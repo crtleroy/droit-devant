@@ -16,8 +16,8 @@ ou par un passager.
 ## Limites connues (version 5)
 
 - Un passager tient le téléphone ; le conducteur regarde la route, pas l'écran.
-- Avant une sortie, la ligne s'estompe et des flèches montrent le côté où se rabattre tant que la bonne voie n'est pas reconnue.
-  Elle ne l'est que si un bord continu de la chaussée est visible : sur une route chargée ou sans marquage, le doute dure.
+- Avant une sortie, la ligne s'estompe tant que la bonne voie n'est pas reconnue. Des flèches montrent où se rabattre si l'image
+  montre une mauvaise voie ; une fausse flèche brève reste possible. La bonne voie n'est reconnue que si un bord continu de la chaussée est visible : sur une route chargée ou sans marquage, le doute dure.
 - Après une sortie ratée, il faut environ 5 secondes pour s'en apercevoir ; en attendant, la consigne suivante n'est pas donnée.
 - La ligne s'arrête devant le véhicule qui précède s'il est proche et bien visible (moins de 15 m environ, le jour surtout).
   Sinon elle peut encore passer dessus. Les piétons, les deux-roues et les véhicules de côté ne sont pas détectés.
