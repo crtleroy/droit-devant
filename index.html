@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Droit Devant</title>
+<meta name="claude:search" content="Droit Devant est un GPS sans carte : l'itinéraire est peint directement sur la route filmée par le téléphone fixé au pare-brise. La démonstration fait rouler une voiture dans une ville simulée, avec la prochaine direction, la distance et l'heure d'arrivée affichées comme sur un panneau routier.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="GPS sans carte : l'itinéraire est peint sur la route filmée par votre téléphone.">
+<meta name="theme-color" content="#0a4396">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body data-screen="loading">
+
+<!-- Dessins réutilisés par les boutons -->
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"/></symbol>
+</svg>
+
+<video id="video" playsinline muted autoplay hidden aria-hidden="true"></video>
+<canvas id="scene" aria-hidden="true"></canvas>
+
+<!-- Accueil -->
+<main id="home" class="screen" hidden>
+  <div class="sign home-sign">
+    <h1><svg class="brand" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 13h-5.5V22h-7v-9H3z"/></svg>Droit Devant</h1>
+    <p class="promise">Suivez le tracé peint sur la route.</p>
+    <p class="caution">Tapez l'adresse à l'arrêt, ou laissez faire votre passager.</p>
+    <form id="search" role="search" autocomplete="off">
+      <label for="dest">Où allez-vous ?</label>
+      <div class="field">
+        <input id="dest" type="search" enterkeyhint="search" placeholder="Adresse, ville ou lieu" autocomplete="off" autocorrect="off" spellcheck="false" aria-describedby="search-msg">
+        <button id="find" class="btn main" type="submit">Chercher</button>
+      </div>
+    </form>
+    <p id="search-msg" class="search-msg" role="status"></p>
+    <ul id="results" class="results"></ul>
+    <div id="chosen" class="chosen" hidden>
+      <p class="chosen-name"><strong id="chosen-label"></strong><span id="chosen-detail"></span></p>
+      <p>Fixez le téléphone au pare-brise, caméra vers la route.</p>
+      <button id="go" class="btn main" type="button">Y aller</button>
+      <button id="change" class="btn ghost" type="button">Changer</button>
+    </div>
+    <div id="home-actions" class="home-actions">
+      <button id="home-settings" class="link" type="button">Réglages</button>
+      <button id="see-demo" class="link" type="button">Voir la démo</button>
+    </div>
+  </div>
+  <p class="credit">Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a></p>
+</main>
+
+<!-- Navigation et démo -->
+<section id="nav" class="screen" aria-label="Navigation" hidden>
+  <div class="top">
+    <div class="sign hud" id="hud">
+      <svg id="arrow" viewBox="0 0 100 100" aria-hidden="true"></svg>
+      <div class="hud-text">
+        <div id="hud-dist" class="hud-dist"></div>
+        <div id="hud-text" class="hud-dir"></div>
+        <div id="hud-street" class="hud-street"></div>
+      </div>
+    </div>
+    <p id="status" class="status" role="status" hidden></p>
+  </div>
+  <div class="tools">
+    <button id="quit" class="tool" type="button" aria-label="Quitter"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+    <button id="mute" class="tool" type="button" aria-label="Couper la voix"><svg aria-hidden="true"><use href="#i-sound"/></svg></button>
+    <button id="nav-settings" class="tool" type="button" aria-label="Réglages"><svg aria-hidden="true"><use href="#i-gear"/></svg></button>
+  </div>
+  <div class="bottom">
+    <div id="quit-ask" class="quit-ask" role="group" aria-label="Quitter le guidage ?" hidden>
+      <b>Quitter le guidage ?</b>
+      <button id="quit-no" class="btn quiet" type="button">Continuer</button>
+      <button id="quit-yes" class="btn danger armed" type="button">Quitter</button>
+    </div>
+    <dl class="trip">
+      <div><dt>Arrivée</dt><dd id="eta">--:--</dd></div>
+      <div><dt>Reste</dt><dd id="left">--</dd></div>
+      <div><dt>Vitesse</dt><dd id="speed">0 km/h</dd></div>
+    </dl>
+    <div id="demo-controls" class="demo-controls" hidden>
+      <button id="pause" class="btn plate" type="button">Pause</button>
+      <button id="replay" class="btn plate" type="button">Rejouer</button>
+    </div>
+    <button id="finish" class="btn main" type="button" hidden>Terminer</button>
+  </div>
+</section>
+
+<!-- Démarrage : ce qu'on attend, ce qui bloque -->
+<section id="start" class="screen" aria-label="Démarrage" hidden>
+  <div class="sign start-sign">
+    <h2 id="start-title" tabindex="-1">On prépare la route</h2>
+    <p id="start-dest" class="start-dest"></p>
+    <ul id="steps" class="steps">
+      <li id="w-camera"><b>Caméra</b><span></span></li>
+      <li id="w-gps"><b>Position</b><span></span></li>
+      <li id="w-route"><b>Itinéraire</b><span></span></li>
+    </ul>
+    <p id="start-help" class="start-help" role="alert"></p>
+    <div class="start-actions">
+      <button id="retry" class="btn main" type="button" hidden>Réessayer</button>
+      <button id="nocam" class="btn ghost" type="button" hidden>Continuer sans caméra</button>
+      <button id="cancel" class="btn ghost" type="button">Annuler</button>
+    </div>
+  </div>
+</section>
+
+<!-- Réglage de la vue, sur l'image de la caméra -->
+<section id="calib" class="screen" aria-label="Régler la vue" hidden>
+  <p class="sign calib-help"><b>Glissez la ligne jaune sur l'horizon.</b> À l'arrêt, face à une route droite.</p>
+  <div class="sheet calib-sheet">
+    <button id="c-done" class="btn solid" type="button">Terminé</button>
+    <details id="c-more">
+      <summary>Avancé</summary>
+      <p class="fine">Les deux traits blancs doivent suivre les bords de votre voie.</p>
+      <label><span>Haut, bas</span><input id="c-horizon" type="range" min="-20" max="20" step="0.1"></label>
+      <label><span>Gauche, droite</span><input id="c-mount" type="range" min="-20" max="20" step="0.1"></label>
+      <label><span>Largeur <output id="c-fov-out"></output></span><input id="c-fov" type="range" min="50" max="85" step="0.5"></label>
+      <button id="c-reset" class="btn quiet" type="button">Remettre à zéro</button>
+    </details>
+  </div>
+</section>
+
+<!-- Réglages -->
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="row head">
+    <h2 id="settings-title">Réglages</h2>
+    <button id="s-close" class="tool plain" type="button" aria-label="Fermer"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <label class="switch"><span><b>Voix</b><small>Annonce les changements de direction.</small></span><input id="s-voice" type="checkbox" role="switch"></label>
+  <div id="s-view" class="block">
+    <b>Vue de la caméra</b>
+    <small>Si le tracé flotte ou part de travers, alignez-le sur la route.</small>
+    <button id="s-calib" class="btn quiet" type="button">Régler la vue</button>
+  </div>
+  <label class="switch"><span><b>Garder des images de la route</b><small id="s-collect-text">Une photo tous les 25 m environ, pour améliorer plus tard le tracé. Les images restent sur ce téléphone, rien n'est envoyé.</small></span><input id="s-collect" type="checkbox" role="switch"></label>
+  <div class="block" id="s-images">
+    <p id="s-count" role="status"></p>
+    <div class="row">
+      <button id="s-gallery" class="btn quiet" type="button" aria-expanded="false">Voir les images</button>
+      <button id="s-clear" class="btn danger" type="button">Tout effacer</button>
+    </div>
+    <div id="gallery" class="gallery" hidden></div>
+  </div>
+  <p class="fine" id="s-privacy">Pour trouver le trajet, votre recherche et votre position sont envoyées aux services publics Photon et OSRM. Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a>.</p>
+</dialog>
+
+<noscript>Droit Devant a besoin de JavaScript pour fonctionner.</noscript>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
