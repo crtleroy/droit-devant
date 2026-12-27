@@ -1,7 +1,7 @@
 // Simulateur : ville fictive, trajet, capteurs bruités et rendu Canvas 2D de la rue.
 // La logique (trajectoire, GPS, gyroscope) ne touche jamais au DOM : elle tourne sous Node.
 // Repère de la scène : x = est, y = nord, z = haut, en mètres, origine = ORIGIN.
-import { toLatLon } from './geo.js';
+import { toLatLon } from './geo.js?v=4';
 
 const ORIGIN = { lat: 46.5312, lon: 2.4178 };
 

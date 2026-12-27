@@ -1,59 +1,9 @@
 // Capteurs du téléphone : caméra arrière, GPS, orientation, écran allumé.
-import { toLocal } from './geo.js';
+import { toLocal } from './geo.js?v=4';
+import { devicePose } from './pose.js?v=4';
 
 const RAD = Math.PI / 180;
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-
-/**
- * Direction visée par la caméra arrière, à partir de deviceorientation (degrés). Pur.
- * R = Rz(alpha) Rx(beta) Ry(gamma), l'axe de la caméra est l'opposé de l'axe z de l'écran.
- * Le résultat ne dépend pas du sens (portrait ou paysage) dans lequel le téléphone est tenu.
- */
-export function cameraDirection(alpha, beta, gamma) {
-  const cA = Math.cos(alpha * RAD), sA = Math.sin(alpha * RAD);
-  const cB = Math.cos(beta * RAD), sB = Math.sin(beta * RAD);
-  const cG = Math.cos(gamma * RAD), sG = Math.sin(gamma * RAD);
-  const m13 = cA * sG + sA * sB * cG;
-  const m23 = sA * sG - cA * sB * cG;
-  const m33 = cB * cG;
-  return { heading: Math.atan2(-m13, -m23), pitch: Math.asin(Math.max(-1, Math.min(1, -m33))) };
-}
-
-/** Transforme la suite de mesures en incréments de cap et en tangage très lissé. Pur. */
-export class OrientationFilter {
-  constructor() { this.reset(); }
-  reset() { this.pitch = null; this.age = 0; this.drove = false; this.pause(); }
-  /** Interruption des mesures : on garde le tangage acquis. */
-  pause() { this.last = null; this.awaySince = null; }
-  /** t en secondes ; moving : la voiture roule. Renvoie l'incrément de cap en radians. */
-  update(alpha, beta, gamma, t, moving = false) {
-    const d = cameraDirection(alpha, beta, gamma);
-    // Téléphone posé à plat (en main, pas encore fixé) : le cap de la caméra n'a pas de sens.
-    if (Math.abs(d.pitch) > 60 * RAD) { this.last = null; return 0; }
-    const prev = this.last;
-    this.last = { heading: d.heading, t };
-    if (this.pitch === null) this.pitch = d.pitch;
-    if (!prev || t <= prev.t || t - prev.t > 1) return 0;
-    const dt = t - prev.t;
-
-    // On cherche l'angle du téléphone par rapport à la voiture, pas à la pesanteur : une côte ou un freinage
-    // ne doit pas compter. Avant le départ on suit l'installation ; en roulant c'est quasi figé (moyenne
-    // sur ~3 min) ; aux arrêts suivants, recalage lent, car on peut être arrêté dans une pente.
-    if (moving && !this.drove) { this.drove = true; if (this.age > 5) this.age = 180; } // déjà posé : on fige
-    this.age += dt;
-    const tau = Math.min(!this.drove ? 3 : moving ? 180 : 40, 0.2 + this.age);
-    this.pitch += (d.pitch - this.pitch) * (1 - Math.exp(-dt / tau));
-    // Support réellement déplacé : écart franc pendant plus d'une seconde, on repart de la nouvelle position.
-    if (Math.abs(d.pitch - this.pitch) > 12 * RAD) {
-      this.awaySince ??= t;
-      if (t - this.awaySince > 1) { this.pitch = d.pitch; this.age = 0; this.awaySince = null; }
-    } else this.awaySince = null;
-
-    const dYaw = wrap(d.heading - prev.heading);
-    // Plus de 200°/s : c'est un recalage de boussole, pas une voiture qui tourne.
-    return Math.abs(dYaw) / Math.max(dt, 1 / 60) > 200 * RAD ? 0 : dYaw;
-  }
-}
 
 /** Position du navigateur -> point attendu par Tracker.fix(). Pur. */
 export function toFix(position) {
@@ -70,7 +20,7 @@ export function cameraErrorKind(e) {
 }
 
 export class Camera {
-  constructor(video) { this.video = video; this.stream = null; this.turn = 0; this.seen = 0; this.time = -1; }
+  constructor(video) { this.video = video; this.stream = null; this.turn = 0; this.seen = 0; this.time = -1; this.shotAt = null; }
 
   /** simple : demande sans dimensions, pour un nouvel essai quand la première est restée sans réponse. */
   async start({ simple = false } = {}) {
@@ -96,9 +46,13 @@ export class Camera {
   /** Date chaque image reçue : seul moyen sûr de repérer une vidéo figée. */
   #watch(turn) {
     if (!this.video.requestVideoFrameCallback) return;
-    const tick = () => {
+    this.shotAt = null;
+    const tick = (now, meta) => {
       if (turn !== this.turn) return;
       this.seen = performance.now();
+      // Instant de prise de vue, quand le navigateur le donne : c'est lui qu'il faut comparer aux capteurs.
+      const age = this.seen - meta?.captureTime;
+      this.shotAt = age >= 0 && age < 200 ? meta.captureTime : null;
       this.video.requestVideoFrameCallback(tick);
     };
     this.video.requestVideoFrameCallback(tick);
@@ -113,6 +67,11 @@ export class Camera {
     }
     if (this.video.paused) this.video.play().catch(() => {});
     return now - this.seen < 1500;
+  }
+
+  /** Quand l'image à l'écran a-t-elle été prise ? À défaut de mieux, 50 ms de retard : courant sur téléphone. En ms. */
+  shownAt(now = performance.now()) {
+    return this.shotAt !== null && now - this.shotAt < 200 ? this.shotAt : now - 50;
   }
 
   get ready() { return !!this.stream && this.video.videoWidth > 0; }
@@ -140,14 +99,15 @@ export class Gps {
   stop() { if (this.id !== null) navigator.geolocation.clearWatch(this.id); this.id = null; }
 }
 
+/** Rotation de l'affichage en degrés : les capteurs, eux, restent dans le repère de l'appareil. */
+const screenAngle = () => globalThis.screen?.orientation?.angle ?? globalThis.orientation ?? 0;
+
 export class Orientation {
-  constructor() {
-    this.filter = new OrientationFilter();
-    this.moving = false; // tenu à jour par la navigation
-    this.yaw = null;
+  /** onPose(pose, t) à chaque mesure ; t en secondes, même horloge que performance.now(). */
+  constructor(onPose = () => {}) {
     this.onEvent = (e) => {
       if (e.alpha === null || e.beta === null || e.gamma === null) return;
-      this.yaw = (this.yaw ?? 0) + this.filter.update(e.alpha, e.beta, e.gamma, e.timeStamp / 1000, this.moving);
+      onPose(devicePose(e.alpha, e.beta, e.gamma, screenAngle()), e.timeStamp / 1000);
     };
   }
   /** À appeler directement dans le geste de l'utilisateur : iOS refuse après le moindre await. */
@@ -156,17 +116,8 @@ export class Orientation {
     if (typeof D?.requestPermission !== 'function') return Promise.resolve(true);
     try { return D.requestPermission().then((r) => r === 'granted', () => false); } catch { return Promise.resolve(false); }
   }
-  /** keep : reprise en cours de route, on garde le tangage appris. */
-  start({ keep = false } = {}) {
-    this.stop();
-    if (keep) this.filter.pause(); else { this.filter.reset(); this.moving = false; }
-    this.yaw = null;
-    addEventListener('deviceorientation', this.onEvent);
-  }
+  start() { this.stop(); addEventListener('deviceorientation', this.onEvent); }
   stop() { removeEventListener('deviceorientation', this.onEvent); }
-  /** Rotation accumulée depuis le dernier appel, en radians ; null sans mesure (le tracker suit alors la route). */
-  takeRotation() { const y = this.yaw; this.yaw = null; return y; }
-  get pitch() { return this.filter.pitch ?? 0; }
 }
 
 /** Garde l'écran allumé. Le système peut le relâcher (arrière-plan, batterie) : on redemande. */

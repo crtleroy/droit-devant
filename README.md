@@ -7,17 +7,20 @@ Prototype expérimental. Le conducteur reste seul maître de sa conduite : les p
 et ce que l'on voit à travers le pare-brise passent toujours avant l'écran. Réglages et saisie à l'arrêt,
 ou par un passager.
 
+- L'image de la route est analysée sur le téléphone, pour poser la ligne sur la voie.
 - Aucune image de la route n'est envoyée : elles restent sur le téléphone, et la collecte est désactivée par défaut.
 - La recherche de destination passe par Photon et le calcul d'itinéraire par OSRM (serveurs publics de démonstration,
   réservés à un usage non commercial). Ils reçoivent la destination et la position de départ.
 - Données cartographiques : © les contributeurs d'OpenStreetMap.
 
-## Limites connues
+## Limites connues (version 4)
 
-- Essais en ville uniquement, avec un passager qui tient le téléphone. Une sortie d'autoroute ratée est détectée en 3 à 5 secondes.
-- À 30-40 m d'un virage, le panneau virtuel peut encore cacher la tête d'un piéton sur le trottoir.
+- Un passager tient le téléphone ; le conducteur regarde la route, pas l'écran.
+- La ligne suit la voie où l'on roule. Avant une sortie, c'est la rangée de voies sous le panneau qui dit où se placer.
+- Après une sortie ratée, les consignes peuvent rester fausses environ 5 secondes.
+- La ligne passe par-dessus le véhicule de devant.
+- Sans marquage au sol, ou sous forte pluie, l'image aide peu : la ligne pâlit et dépend du GPS et des capteurs.
 - Si le GPS ne donne ni cap ni vitesse, un départ à contresens n'est pas annoncé.
-- Validé en simulation seulement ; premiers essais sur de vrais téléphones en cours.
 
 ## Essayer sur un ordinateur
 

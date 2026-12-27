@@ -1,13 +1,15 @@
 // Écrans, HUD, réglages, voix et boucle d'affichage.
-import { DEMO_ONLY } from './config.js';
-import { distance as meters, angleDiff } from './geo.js';
-import { parseOsrm, formatDistance, speakDistance } from './route.js';
-import { Tracker } from './tracker.js';
-import { project, horizonY, focal } from './projection.js';
-import { drawOverlay } from './overlay.js';
-import { searchPlaces, fetchRoute } from './services.js';
-import { Camera, Gps, Orientation, WakeLock, CourseFinder, cameraErrorKind, judgeFix } from './sensors.js?v=3';
-import { ImageStore, shouldCapture, grab } from './collect.js';
+import { DEMO_ONLY } from './config.js?v=4';
+import { distance as meters, angleDiff } from './geo.js?v=4';
+import { parseOsrm, formatDistance, speakDistance, lanePhrase, speakLanes, approachDistance } from './route.js?v=4';
+import { Tracker } from './tracker.js?v=4';
+import { project, horizonY, focal, vanishingPoint } from './projection.js?v=4';
+import { drawOverlay, roadHeading } from './overlay.js?v=4';
+import { PoseFuser } from './pose.js?v=4';
+import { VisionLoop, visibleCrop } from './vision-loop.js?v=4';
+import { searchPlaces, fetchRoute } from './services.js?v=4';
+import { Camera, Gps, Orientation, WakeLock, CourseFinder, cameraErrorKind, judgeFix } from './sensors.js?v=4';
+import { ImageStore, shouldCapture, grab } from './collect.js?v=4';
 
 const RAD = Math.PI / 180;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -42,7 +44,8 @@ export class VoicePlanner {
     const same = l && l.kind === step.kind && meters(l.pos, pos) < 25 && Math.abs(l.angle - (step.angle ?? 0)) < 0.6;
     if (!same) this.last = { kind: step.kind, angle: step.angle ?? 0, pos, said: 0 };
     const me = this.last;
-    const far = clamp(speed * 14, 200, 600), near = clamp(speed * 4, 40, 150);
+    const lanes = speakLanes(step.lanes); // il faut le temps de changer de voie : on prévient plus tôt
+    const far = Math.max(clamp(speed * 14, 200, 600), lanes ? approachDistance(speed) : 0), near = clamp(speed * 4, 40, 150);
     if (distance <= near) {
       if (me.said >= 2) return null;
       me.said = 2;
@@ -50,7 +53,7 @@ export class VoicePlanner {
     }
     if (distance <= far && distance > near * 1.6 && me.said < 1) {
       me.said = 1;
-      return `Dans ${speakDistance(distance)}, ${step.voice.charAt(0).toLowerCase()}${step.voice.slice(1)}`;
+      return `Dans ${speakDistance(distance)}, ${step.voice.charAt(0).toLowerCase()}${step.voice.slice(1)}${lanes ? `. ${lanes.charAt(0).toUpperCase()}${lanes.slice(1)}` : ''}`;
     }
     return null;
   }
@@ -104,8 +107,23 @@ export function guidanceState({ arrived, uturn, back, lost, failed, silence }) {
   return silence > 4 ? 'estimated' : 'ok';
 }
 
+/**
+ * Branches d'un carrefour telles qu'on les montre dans le panneau. Pur. Une bretelle ne s'écarte que de quelques degrés :
+ * dessinée telle quelle, elle passerait pour « tout droit ». On l'écarte donc sur le panneau, jamais au sol.
+ */
+export function signBranches({ kind, angle = 0, branches = [], out = null }) {
+  if (kind !== 'fork' && kind !== 'turn') return { angle, ghosts: [] };
+  const fork = kind === 'fork';
+  const shown = fork && angle ? Math.sign(angle) * Math.max(0.65, Math.abs(angle)) : angle;
+  const mine = out ?? angle;
+  const gap = fork ? 0.6 : 0.5;
+  let ghosts = branches.map((b) => (b < mine ? Math.min(b, shown - gap) : Math.max(b, shown + gap)));
+  if (fork && !branches.length && angle) ghosts = [shown - Math.sign(angle) * 0.8]; // il y a forcément une autre branche
+  return { angle: shown, ghosts: ghosts.filter((g) => Math.abs(g) < 2.7) };
+}
+
 /** Dessin de la flèche : tige qui monte (d'où l'on vient) puis branche dans la direction à prendre. */
-export function arrowShape(kind, angle = 0) {
+export function arrowShape(kind, angle = 0, ghosts = []) {
   if (kind === 'straight') return arrowShape('turn', 0);
   if (kind === 'uturn') return arrowShape('turn', -Math.PI);
   if (kind === 'recalc') return { thin: 'M82 50A32 32 0 1 1 70 25', shaft: '', head: 'M60 8L88 24L62 42Z', box: '0 0 100 100' };
@@ -142,10 +160,22 @@ export function arrowShape(kind, angle = 0) {
   const pivot = [50, straight ? 60 : 50];
   const tip = [pivot[0] + dir[0] * 28, pivot[1] + dir[1] * 28];
   const h = headAt(tip, dir);
+  const ends = ghosts.map((g) => [pivot[0] + Math.sin(g) * 42, pivot[1] - Math.cos(g) * 42]);
   return {
     shaft: `M50 94V${pivot[1]}L${tip.map((v) => v.toFixed(1)).join(' ')}`,
-    head: h.d, box: box([[42, 94], [58, 94], ...h.pts]),
+    head: h.d, box: box([[42, 94], [58, 94], ...h.pts, ...ends]),
+    ...(ends.length ? { ghost: ends.map((e) => `M${pivot.join(' ')}L${e.map((v) => v.toFixed(1)).join(' ')}`).join('') } : {}),
   };
+}
+
+const LANE_ANGLES = { uturn: -Math.PI, 'sharp left': -2.2, left: -Math.PI / 2, 'slight left': -0.65, straight: 0, 'slight right': 0.65, right: Math.PI / 2, 'sharp right': 2.2 };
+
+/** Flèches peintes d'une voie : [{angle, main}] ; main = celle qui mène à la bonne branche. Pur. */
+export function laneArrows(lane, stepAngle) {
+  const angles = lane.indications.map((i) => LANE_ANGLES[i]).filter((a) => a !== undefined);
+  if (!angles.length) angles.push(lane.valid && Math.abs(stepAngle) > 0.05 ? Math.sign(stepAngle) * clamp(Math.abs(stepAngle), 0.65, 1.6) : 0);
+  const best = angles.reduce((a, b) => (Math.abs(angleDiff(b, stepAngle)) < Math.abs(angleDiff(a, stepAngle)) ? b : a));
+  return angles.map((angle) => ({ angle, main: lane.valid && angle === best })).sort((a, b) => a.main - b.main);
 }
 
 /** Chaque blocage a un titre court et une chose à faire. */
@@ -176,6 +206,12 @@ export function describeError(kind, { ios = false } = {}) {
   };
 }
 
+/** Ici, les marquages vus peuvent être ceux d'une autre rue : virage franc, ou carrefour où l'on tourne. Pur. */
+export function roadTurns(route, s) {
+  if (Math.abs(angleDiff(route.pointAt(s + 10).heading, route.pointAt(s - 6).heading)) > 0.2) return true;
+  return route.steps.some((k) => k.kind !== 'arrive' && s > k.s - 25 && s < k.s + 15 && (k.kind === 'roundabout' || Math.abs(k.angle) > 0.35));
+}
+
 // ───────────── Application ─────────────
 
 const $ = (id) => document.getElementById(id);
@@ -183,8 +219,16 @@ const setText = (el, text) => { if (el.textContent !== text) el.textContent = te
 
 function boot() {
   const canvas = $('scene'), ctx = canvas.getContext('2d');
-  const camera = new Camera($('video')), gps = new Gps(), orientation = new Orientation(), wake = new WakeLock();
+  const camera = new Camera($('video')), gps = new Gps(), wake = new WakeLock();
   const store = new ImageStore();
+  const fuser = new PoseFuser();
+  const orientation = new Orientation((pose, t) => fuser.sensors(pose, t));
+  let mask = null;                // dernière chaussée visible {canvas, w, cam, at}
+  const vision = new VisionLoop({
+    onView(view, mark, t) {
+      if (fuser.vision(view, mark, t)) mask = view.mask ? keepMask(view.mask, mark, t) : null;
+    },
+  });
   const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
   let mode = 'loading';           // loading, home, demo, start, nav, calib
@@ -193,7 +237,7 @@ function boot() {
   let paused = false, arrived = false;
   let dest = null, near = null;   // destination choisie, dernière position connue (en mémoire seulement)
   let withoutCamera = false, orientationOk = false;
-  let travelled = 0, lastCapture = null, moved = false;
+  let travelled = 0, lastCapture = null;
   let lastFix = null, lastFixAt = 0, resync = false;
   let rerouting = false, gate = new RerouteGate(), failed = null;
   let course = new CourseFinder();
@@ -246,7 +290,7 @@ function boot() {
   }
   const notify = (text, seconds = 6) => { note = { text, until: performance.now() + seconds * 1000 }; };
 
-  function release() { clearInterval(gpsTimer); camera.stop(); gps.stop(); orientation.stop(); wake.stop(); }
+  function release() { clearInterval(gpsTimer); camera.stop(); gps.stop(); orientation.stop(); vision.reset(); mask = null; wake.stop(); }
 
   // — Démo : même chaîne que le réel, capteurs simulés —
   function newDemo() {
@@ -270,7 +314,7 @@ function boot() {
     const me = ++session;
     wake.start();
     say('C\'est parti. Suivez le tracé.');
-    try { sim ??= new (await import('./sim.js')).Sim(); } catch {
+    try { sim ??= new (await import('./sim.js?v=4')).Sim(); } catch {
       if (me === session) { show('home'); setText($('search-msg'), 'La démo n\'a pas pu se charger. Vérifiez votre connexion.'); }
       return;
     }
@@ -285,7 +329,7 @@ function boot() {
       tracker.rotate(sim.takeRotation());
       tracker.predict(h);
       const fix = sim.takeFix();
-      if (fix) tracker.fix(fix);
+      if (fix) { tracker.fix(fix); lastFix = fix; }
     }
   }
 
@@ -313,6 +357,7 @@ function boot() {
 
   /** Capteur de mouvement, première question posée car iOS l'exige dans le toucher. Ne bloque jamais la suite. */
   function askMotion(me) {
+    fuser.reset();
     orientation.start();
     if (orientationOk) return Promise.resolve();
     const asked = orientation.requestPermission().then((ok) => {
@@ -427,7 +472,7 @@ function boot() {
       tracker = new Tracker(r);
       tracker.fix(lastFix);
       planner = new VoicePlanner();
-      arrived = moved = resync = false; travelled = 0; lastCapture = null;
+      arrived = resync = false; travelled = 0; lastCapture = null;
       rerouting = false; failed = null; prefix = ''; wasMoving = false;
       gate = new RerouteGate(performance.now() / 1000, 3); // départ à l'envers : on revérifie vite
       state = 'ok'; uturnSaid = -Infinity; sleepWarned = false; camDelay = 3000;
@@ -526,17 +571,59 @@ function boot() {
     slow = ms > 26 ? slow + 1 : Math.max(0, slow - 1);
     if (slow > 45 && quality > 1) { quality -= 0.5; slow = 0; }
   }
-  function view() {
+  /** Caméra de référence, sans rotation : optique et hauteur. */
+  function lens() {
     const real = mode === 'nav' || mode === 'calib';
     const v = $('video');
-    const cam = { x: 0, y: 0, h: 1.35, yaw: 0, pitch: -1.5 * RAD, cx: W / 2, cy: H / 2 };
+    const cam = { x: 0, y: 0, h: 1.3, yaw: 0, pitch: -1.5 * RAD, roll: 0, cx: W / 2, cy: H / 2 };
     cam.f = focal(shownLongSide(W, H, real && v.videoWidth, real && v.videoHeight), real ? settings.fov : DEFAULTS.fov);
-    if (real) cam.pitch = clamp(orientation.pitch + settings.horizon * RAD, -1, 1);
     return cam;
+  }
+  /** Instant de prise de vue de l'image affichée, en s, sur l'horloge des capteurs. */
+  const shotTime = (now) => camera.shownAt(now) / 1000 + fuser.shift;
+  /** Caméra et confiance au moment où l'image affichée a été prise. */
+  function look(now) {
+    const heading = roadHeading(tracker.route, tracker.s);
+    // Sans image, rien à épouser : vue fixe, téléphone supposé dans l'axe.
+    if (document.body.classList.contains('no-camera')) return { cam: { ...lens(), yaw: heading }, pose: undefined };
+    const { route, s } = tracker;
+    fuser.offset = { pitch: settings.horizon * RAD, yaw: settings.mount * RAD };
+fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) }, now / 1000);
+    const pose = fuser.current(shotTime(now));
+    const cam = { ...lens(), pitch: pose.pitch, roll: pose.roll, yaw: heading + pose.yawToRoad };
+    return { cam, pose };
+  }
+  /** Envoie au besoin l'image affichée à l'analyse, avec la pose qu'avait le téléphone quand elle a été prise. */
+  let restarts = 0;
+  function watchRoad(now) {
+    const v = $('video');
+    if (!camera.ready || document.body.classList.contains('no-camera')) return;
+    if (fuser.restarts !== restarts) { restarts = fuser.restarts; vision.stop(); } // l'analyse suivait une fausse piste
+    vision.tick(now, v, () => {
+      const crop = visibleCrop(W, H, v.videoWidth, v.videoHeight), k = crop.w / W;
+      const mark = fuser.mark(shotTime(now), { f: lens().f * k, cx: crop.w / 2, cy: crop.h / 2 });
+      return { crop, mark, prior: fuser.prior(mark) };
+    }, tracker.speed < 1);
+  }
+  function keepMask({ data, width, height }, mark, t) {
+    const canvas = mask?.canvas ?? document.createElement('canvas');
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+    const g = canvas.getContext('2d'), img = g.createImageData(width, height);
+    for (let i = 0; i < data.length; i++) img.data[4 * i + 3] = data[i];
+    g.putImageData(img, 0, 0);
+    // Point de fuite et roulis au moment de la prise de vue : ils servent à recaler le masque sur l'image affichée.
+    const p = fuser.expected(mark), k = W / (2 * mark.cx);
+    return { canvas, scale: W / width, x: p.vanishX * k, y: p.horizonY * k, roll: p.roll, t };
+  }
+  function maskFor(cam, now) {
+    if (!mask || now / 1000 - mask.t > 0.5) return null;
+    const v = vanishingPoint(cam, cam.yaw - roadHeading(tracker.route, tracker.s)), a = cam.roll - mask.roll;
+    const c = Math.cos(a), q = Math.sin(a), k = mask.scale;
+    return { canvas: mask.canvas, matrix: [c * k, q * k, -q * k, c * k, v.x - c * mask.x + q * mask.y, v.y - q * mask.x - c * mask.y] };
   }
 
   function drawDemo(time) {
-    const cam = view();
+    const cam = lens();
     ctx.save();
     sim.draw(ctx, { ...cam, x: sim.pose.x, y: sim.pose.y, yaw: sim.pose.yaw }, W, H);
     ctx.restore();
@@ -544,9 +631,9 @@ function boot() {
     collect(canvas, sim.pose.speed);
     paintRoute({ ...cam, yaw: tracker.heading }, time);
   }
-  function paintRoute(cam, time) {
+  function paintRoute(cam, time, extra) {
     ctx.save();
-    drawOverlay(ctx, { cam, tracker, laneOffset: 1.9, width: W, height: H, time });
+    drawOverlay(ctx, { cam, tracker, laneOffset: 1.9, width: W, height: H, time, accuracy: lastFix?.accuracy, top: bannerBottom, ...extra });
     ctx.restore();
   }
   function collect(source, speed) {
@@ -554,8 +641,9 @@ function boot() {
     lastCapture = travelled;
     grab(source).then((blob) => blob && store.add(blob, { source: mode === 'demo' ? 'demo' : 'route' })).catch(() => {});
   }
-  function drawCalib() {
-    const cam = { ...view(), yaw: settings.mount * RAD };
+  function drawCalib(now) {
+    const raw = fuser.raw(shotTime(now));
+    const cam = { ...lens(), yaw: settings.mount * RAD, pitch: clamp(raw.pitch + settings.horizon * RAD, -1, 1), roll: raw.roll };
     const line = (x) => {
       const a = project(cam, x, 3.5, 0), b = project(cam, x, 90, 0);
       if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
@@ -564,13 +652,12 @@ function boot() {
     if ($('c-more').open) for (const [color, width] of [['rgba(13,23,38,.6)', 8], ['#fff', 4]]) {
       ctx.strokeStyle = color; ctx.lineWidth = width; line(-1.75); line(1.75);
     }
-    const y = horizonY(cam);
+    const x = W > H ? W * 0.3 : W / 2, y = horizonY(cam, x);
     for (const [color, width] of [['rgba(13,23,38,.6)', 8], ['#ffc61a', 4]]) {
       ctx.strokeStyle = color; ctx.lineWidth = width;
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, horizonY(cam, 0)); ctx.lineTo(W, horizonY(cam, W)); ctx.stroke();
     }
     // Poignée : on voit d'emblée que la ligne se déplace, et dans quel sens.
-    const x = W > H ? W * 0.3 : W / 2;
     ctx.fillStyle = '#ffc61a'; ctx.beginPath(); ctx.arc(x, y, 28, 0, 7); ctx.fill();
     ctx.fillStyle = '#0d1726'; ctx.beginPath();
     for (const d of [-1, 1]) { ctx.moveTo(x, y + d * 18); ctx.lineTo(x - 9, y + d * 6); ctx.lineTo(x + 9, y + d * 6); ctx.closePath(); }
@@ -609,15 +696,13 @@ function boot() {
       watchSpeed(Math.max(performance.now() - t0, dt * 1000));
     } else {
       ctx.clearRect(0, 0, W, H);
-      const turn = orientation.takeRotation();
       if (mode !== 'start' && !suspended) watchCamera(now);
       if (driving && !suspended) {
         const silence = (now - lastFixAt) / 1000;
-        // Tant qu'on n'a pas roulé, une rotation vient du téléphone qu'on installe, pas de la voiture.
-        if (turn !== null && (moved ||= tracker.speed > 1)) tracker.rotate(turn);
+        // Le téléphone est tenu en main : sa rotation ne dit rien de sûr sur celle de la voiture. Le tracker suit donc
+        // la route et le GPS seuls ; la rotation sert à l'affichage (PoseFuser).
         if (silence < 20 && !arrived) { tracker.predict(dt); travelled += tracker.speed * dt; }
         if (tracker.arrived && !arrived) arrive();
-        orientation.moving = tracker.speed > 1;
         if (tracker.speed > 2) {
           if ($('settings').open) $('settings').close();
           if (mode === 'calib') { endCalib(); notify('Réglages fermés : vous roulez.'); }
@@ -625,26 +710,50 @@ function boot() {
       }
       if (mode === 'nav') {
         if (!document.body.classList.contains('no-camera')) collect($('video'), tracker.speed);
-        if (state === 'ok' || state === 'estimated' || state === 'arrived') paintRoute({ ...view(), yaw: tracker.heading + settings.mount * RAD }, now / 1000);
-      } else if (mode === 'calib') drawCalib();
+        const { cam, pose } = look(now);
+        if (!suspended) watchRoad(now);
+        if (state === 'ok' || state === 'estimated' || state === 'arrived') paintRoute(cam, now / 1000, { pose, mask: maskFor(cam, now) });
+      } else if (mode === 'calib') drawCalib(now);
     }
     if ((mode === 'demo' || mode === 'nav') && now - lastHud > 200) { lastHud = now; updateHud(now); }
   }
 
   // — HUD —
   let arrowKey = '', hudSteady = false, shown = null, shownAt = 0; // dernière consigne affichée
-  function drawArrow(kind, angle) {
-    const key = `${kind}|${angle.toFixed(2)}`;
+  const svgEl = (tag, attrs) => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+  /** Rangée de voies sous le panneau, à l'approche d'un carrefour où toutes ne conviennent pas. */
+  let laneKey = '';
+  function showLanes(step, distance) {
+    const wanted = step?.lanes && step.lanes.some((l) => !l.valid) && distance <= approachDistance(tracker.speed) ? step : null;
+    $('lanes').hidden = !wanted;
+    if (!wanted) { laneKey = ''; return; }
+    const key = JSON.stringify([step.lanes, step.angle]);
+    if (key === laneKey) return;
+    laneKey = key;
+    const text = lanePhrase(step.lanes);
+    setText($('lanes-text'), text.charAt(0).toUpperCase() + text.slice(1));
+    $('lanes').setAttribute('aria-label', `Voies conseillées : ${text || step.lanes.map((l, i) => (l.valid ? i + 1 : 0)).filter(Boolean).join(', ')}`);
+    $('lanes-row').replaceChildren(...step.lanes.map((lane) => {
+      const svg = svgEl('svg', { viewBox: '0 0 100 100', class: lane.valid ? 'lane good' : 'lane' });
+      for (const { angle, main } of laneArrows(lane, step.angle)) {
+        const s = arrowShape('turn', angle), cls = main ? 'on' : 'dim';
+        svg.append(svgEl('path', { d: s.shaft, class: `shaft ${cls}` }), svgEl('path', { d: s.head, class: `head ${cls}` }));
+      }
+      return svg;
+    }));
+  }
+  function drawArrow(kind, angle, ghosts = []) {
+    const key = `${kind}|${angle.toFixed(2)}|${ghosts.map((g) => g.toFixed(2))}`;
     if (key === arrowKey) return;
     arrowKey = key;
-    const s = arrowShape(kind, angle), svg = $('arrow');
-    const make = (tag, attrs) => {
-      const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
-      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-      return el;
-    };
+    const s = arrowShape(kind, angle, ghosts), svg = $('arrow'), make = svgEl;
     svg.setAttribute('viewBox', s.box);
     svg.replaceChildren(
+      ...(s.ghost ? [make('path', { d: s.ghost, class: 'ghost' })] : []),
       ...(s.thin ? [make('path', { d: s.thin, class: 'thin' })] : []),
       make('path', { d: s.shaft, class: kind === 'arrive' ? 'pole' : 'shaft' }),
       ...(s.ring ? [make('circle', { ...s.ring, class: 'ring' })] : []),
@@ -659,6 +768,7 @@ function boot() {
     back: { icon: 'straight', text: 'C\'est bon', street: 'Vous êtes dans le bon sens', voice: 'C\'est bon, vous êtes dans le bon sens.' },
     uturn: { icon: 'uturn', text: 'Faites demi-tour', street: 'Dès que possible, sans danger', voice: 'Faites demi-tour dès que possible.' },
   };
+  let bannerBottom = null; // bas du bandeau : la balise ne doit pas passer dessous
   function readState(now) {
     if (mode === 'demo') return arrived ? 'arrived' : 'ok';
     // À l'arrêt, certains téléphones n'envoient plus de points : ce n'est pas une perte de signal.
@@ -671,6 +781,7 @@ function boot() {
     if (state !== was) { stateAt = now; stateSaid = false; hudSteady = false; }
     const plain = PLAIN[state];
     const next = tracker.next();
+    if (plain || arrived || !next) showLanes(null);
     if (plain) {
       drawArrow(plain.icon, 0);
       setText($('hud-dist'), ''); setText($('hud-text'), plain.text); setText($('hud-street'), plain.street);
@@ -689,7 +800,9 @@ function boot() {
     } else if (!(mode === 'nav' && hudSteady && (tracker.suspect || turning(next.step, now)))) { // premier point suspect : on se tait et on ne change rien
       const { step, distance } = next;
       hudSteady = true; shown = step; shownAt = now;
-      drawArrow(step.kind, step.angle ?? 0);
+      const sign = signBranches(step);
+      drawArrow(step.kind, sign.angle, sign.ghosts);
+      showLanes(step, distance);
       setText($('hud-dist'), formatDistance(Math.max(0, distance)));
       setText($('hud-text'), step.kind === 'arrive' && step.side ? `Arrivée ${step.side}` : step.text);
       setText($('hud-street'), step.kind === 'arrive' && mode === 'nav' ? dest.label : step.name || '');
@@ -720,6 +833,7 @@ function boot() {
     }
     $('status').hidden = !msg;
     setText($('status'), msg);
+    bannerBottom = $('hud').parentElement.getBoundingClientRect().bottom;
     if (quitAsk && now > quitAsk) askQuit(false);
   }
   /** Carrefour atteint mais voiture pas encore tournée : la consigne suivante attend qu'on soit dans la bonne rue. */
@@ -877,7 +991,7 @@ function boot() {
     if (mode === 'start') { if (dest) startNav({ noCamera: withoutCamera }); else goHome(); return; }
     camDelay = 3000;
     restartCamera();
-    orientation.start({ keep: true });
+    fuser.pause(); orientation.start();
     if (calibBack === 'home' && mode === 'calib') return;
     const me = session;
     resync = true; lastFixAt = performance.now(); course = new CourseFinder();
@@ -957,7 +1071,7 @@ function boot() {
   canvas.onpointerdown = (e) => { if (mode === 'calib') { drag = { y: e.clientY }; canvas.setPointerCapture(e.pointerId); } };
   canvas.onpointermove = (e) => {
     if (!drag || mode !== 'calib') return;
-    const f = view().f;
+    const f = lens().f;
     settings.horizon = clamp(settings.horizon + (e.clientY - drag.y) / f / RAD, -20, 20);
     drag = { y: e.clientY };
     syncCalib();

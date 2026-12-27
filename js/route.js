@@ -1,5 +1,5 @@
 // Itinéraire : lecture d'une réponse OSRM, polyligne lissée, manœuvres et textes français.
-import { angleDiff, distance, toLatLon, EARTH_RADIUS } from './geo.js';
+import { angleDiff, distance, toLatLon, EARTH_RADIUS } from './geo.js?v=4';
 
 const RAD = Math.PI / 180;
 const M_PER_DEG = EARTH_RADIUS * RAD;
@@ -300,7 +300,7 @@ export function parseOsrm(json) {
   const steps = [];
   placed.forEach((item, i) => {
     const s = describe(item, placed[i + 1], placed[i - 1]);
-    if (s) steps.push({ r: item.r, ...s });
+    if (s) steps.push({ r: item.r, ...s, ...(s.kind === 'arrive' ? {} : junction(item, placed[i - 1], s.kind)) });
   });
   if (!steps.length || steps[steps.length - 1].kind !== 'arrive') {
     steps.push({ r: raw.length, ...arrival() });
@@ -327,6 +327,72 @@ function turnAngle(before, after, modifier) {
   // Le sens annoncé fait foi : à une fourche, la géométrie seule peut dire l'inverse.
   if (known && (Math.sign(angle) !== Math.sign(known) || Math.abs(angle) < 0.1)) return known;
   return angle;
+}
+
+// ---------------------------------------------------------------- carrefours
+
+const metresBetween = (a, b) => (Array.isArray(a) && Array.isArray(b) ? distance({ lon: a[0], lat: a[1] }, { lon: b[0], lat: b[1] }) : Infinity);
+
+/** Voies de gauche à droite, ou null : beaucoup de rues n'ont pas ce renseignement, et il peut être partiel. */
+function readLanes(lanes) {
+  if (!Array.isArray(lanes) || lanes.length < 2) return null;
+  const out = lanes.map((l) => ({ valid: l?.valid === true, indications: Array.isArray(l?.indications) ? l.indications.filter((x) => typeof x === 'string' && x !== 'none') : [] }));
+  return out.some((l) => l.valid) ? out : null;
+}
+
+/**
+ * Ce qu'OSRM sait du carrefour d'une manœuvre.
+ * - lanes : voies de gauche à droite {valid, indications}, ou null ;
+ * - branches : angles des autres sorties permises, par rapport au sens d'arrivée (radians, positif à droite) ;
+ * - out : angle de la branche à prendre, mesuré de la même façon, ou null ;
+ * - clearance : distance au carrefour voisin le plus proche (m) ; en dessous de la précision du GPS, on peut les confondre.
+ */
+function junction({ step }, previous, kind) {
+  const list = Array.isArray(step.intersections) ? step.intersections : [];
+  const at = list[0] || {};
+  const lanes = readLanes(at.lanes);
+  const { bearings } = at;
+  const known = Array.isArray(bearings) && Number.isInteger(at.in) && Number.isInteger(at.out)
+    && Number.isFinite(bearings[at.in]) && Number.isFinite(bearings[at.out]);
+  const angleOf = (b) => angleDiff((b - bearings[at.in] - 180) * RAD, 0);
+  // Sur un anneau, les branches d'entrée ne disent rien des sorties.
+  const branches = !known || kind === 'roundabout' ? [] : bearings
+    .map((b, i) => (i === at.in || i === at.out || !Number.isFinite(b) || at.entry?.[i] === false ? null : angleOf(b)))
+    .filter((a) => a !== null && Math.abs(a) < 2.8)
+    .sort((a, b) => a - b);
+  // Carrefours voisins où l'on pourrait se tromper : au moins une sortie permise de plus que notre route.
+  const decision = (x) => Array.isArray(x?.bearings) && x.bearings.filter((_, i) => i !== x.in && x.entry?.[i] !== false).length > 1;
+  const before = (previous?.step.intersections || []).slice(1).reverse().find(decision);
+  const after = list.slice(1).find(decision);
+  const clearance = Math.min(metresBetween(before?.location, at.location), metresBetween(after?.location, at.location));
+  return { lanes, branches, out: known && kind !== 'roundabout' ? angleOf(bearings[at.out]) : null, clearance };
+}
+
+/** « 2 voies de droite », « voie de gauche »... ; '' si toutes conviennent ou si les bonnes voies ne se suivent pas. */
+export function lanePhrase(lanes) {
+  if (!lanes) return '';
+  const good = lanes.map((l) => l.valid);
+  const n = good.filter(Boolean).length;
+  const from = good.indexOf(true);
+  if (!n || n === lanes.length || good.lastIndexOf(true) - from + 1 !== n) return '';
+  const where = from + n === lanes.length ? 'de droite' : from === 0 ? 'de gauche' : 'du milieu';
+  // « Du milieu » ne veut rien dire si les voies ne sont pas centrées (2e voie sur 4).
+  if (where === 'du milieu' && from !== lanes.length - from - n) {
+    return n === 1 ? `${from + 1 === 1 ? '1re' : `${from + 1}e`} voie en partant de la gauche` : '';
+  }
+  return n === 1 ? `voie ${where}` : `${n} voies ${where}`;
+}
+
+/** Même chose, à dire : « prenez l'une des 2 voies de droite ». */
+export function speakLanes(lanes) {
+  const text = lanePhrase(lanes);
+  if (!text) return '';
+  return /^\d+ voies/.test(text) ? `prenez l'une des ${text}` : `prenez la ${text.replace('2e', 'deuxième').replace('3e', 'troisième').replace(/^(\d)e/, '$1ième')}`;
+}
+
+/** Distance à laquelle on prépare un carrefour : 120 m en ville, 800 m sur voie rapide. */
+export function approachDistance(speed) {
+  return 120 + 680 * clamp((speed - 14) / 11, 0, 1);
 }
 
 const first = (v) => String(v || '').split(';')[0].trim();

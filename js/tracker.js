@@ -1,5 +1,5 @@
 // Recalage : position le long de l'itinéraire et cap, à partir du GPS (1 Hz), du gyroscope et de la route.
-import { angleDiff, toLocal } from './geo.js';
+import { angleDiff, toLocal } from './geo.js?v=4';
 
 const JUMP = 40; // écart au-delà duquel on se recale d'un coup, m
 const OFF_ROUTE = 35; // distance minimale au tracé pour douter, m

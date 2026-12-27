@@ -5,7 +5,10 @@ l'itinéraire est peint dessus. Application web statique, modules ES, aucune dé
 
 ## Principes
 
-1. **Le recalage vient de l'itinéraire, pas du GPS brut.** Un GPS de téléphone se trompe de plusieurs
+0. **L'image commande, les capteurs secondent** (à partir de la version 4). Premier essai réel, téléphone tenu en main sur
+   autoroute : le tracé flottait au-dessus ou au-dessous de la route. La position de la route à l'écran vient donc de l'analyse
+   de l'image ; les capteurs font le lien entre deux analyses ; l'itinéraire dit seulement où aller.
+1. **La position le long du trajet vient de l'itinéraire, pas du GPS brut.** Un GPS de téléphone se trompe de plusieurs
    mètres de côté : dessiné tel quel, le tracé sauterait d'un trottoir à l'autre. On projette donc la position
    sur l'itinéraire, on avance à l'estime entre deux points GPS (1 Hz), et le cap fusionne gyroscope,
    cap GPS et direction de la route.
@@ -34,6 +37,9 @@ Caméra : `{x, y, h, yaw, pitch, f, cx, cy}` ; `pitch` positif vers le haut, `f`
 - `steps[i] = {s, kind: 'turn'|'fork'|'merge'|'roundabout'|'arrive', angle, exit?, name, text, voice}` ; `angle` en radians
   (0 tout droit, positif à droite, ±π demi-tour). `text` court (« À droite »), `voice` phrase complète sans la distance.
   Les étapes sans décision (depart, new name / continue tout droit) sont omises.
+- Carrefours : `steps[i].lanes` = voies de gauche à droite `{valid, indications}` ou null ; `branches` = angles des autres sorties
+  permises, par rapport au sens d'arrivée ; `out` = angle de la nôtre ; `clearance` = distance au carrefour voisin. Données OSM,
+  souvent absentes, toujours indicatives. `lanePhrase`, `speakLanes`, `approachDistance(vitesse)` (120 m en ville, 800 m sur voie rapide)
 - `formatDistance(m)` (« 120 m », « 1,4 km »), `speakDistance(m)` (« 200 mètres »)
 
 `js/tracker.js` (pur)
@@ -49,9 +55,10 @@ Caméra : `{x, y, h, yaw, pitch, f, cx, cy}` ; `pitch` positif vers le haut, `f`
 - `horizonY(cam)` ; `focal(longSidePx, fovDeg)`
 
 `js/overlay.js`
-- `drawOverlay(ctx, {cam, tracker, laneOffset, width, height, time})` : tapis presque transparent à bords blancs doublés de bleu, chevrons espacés
-  posé sur la chaussée, estompé environ 25 m après la prochaine manœuvre (sinon il passe à travers les immeubles) ; à la manœuvre,
-  balise française type J4 (panneau bleu, chevrons blancs dans le sens du virage) dressée dans la scène ; repère de destination.
+- `drawOverlay(ctx, {cam, tracker, laneOffset, width, height, time, pose?, accuracy?, top?, mask?})` : ligne lumineuse posée au sol
+  (voir version 4), autres branches du carrefour en gris barré, balise type J4 dressée dans la scène, repère de destination.
+  `pose` = `PoseFuser.current` (parfaite par défaut), `accuracy` = précision du GPS, `top` = bas du bandeau, `mask` = `{canvas, matrix}`
+- `buildPath`, `branchCertainty`, `roadHeading` : purs, testés
 
 `js/sim.js`
 - `new Sim(seed?)` : ville fictive en damier, parcours avec virages gauche et droite, ~1 km, conduite à droite (décalage 1,9 m)
@@ -62,8 +69,43 @@ Caméra : `{x, y, h, yaw, pitch, f, cx, cy}` ; `pitch` positif vers le haut, `f`
 
 `js/services.js` : `searchPlaces(texte, près?) -> [{label, detail, lat, lon}]` (Photon) ; `fetchRoute(de, vers) -> json` (OSRM public ; en roulant, impose le sens de départ via `bearings`,
   puis réessaie sans si OSRM refuse)
-`js/sensors.js` : caméra arrière, GPS, orientation (cap relatif et tangage), wake lock ; permissions iOS demandées dans le geste
+`js/sensors.js` : caméra arrière (avec l'instant de prise de vue), GPS, orientation brute, wake lock ; permissions iOS demandées dans le geste
 `js/collect.js` : `shouldCapture` (pur : tous les 25 m, en mouvement), stockage IndexedDB plafonné avec repli mémoire, lister, tout effacer
 `js/app.js`, `index.html`, `css/style.css` : écrans, HUD, réglages, voix
 `fonts/` : Overpass servie localement (OFL), aucun appel à un tiers
 `js/config.js` : `DEMO_ONLY`
+
+## Réalité augmentée (version 4)
+
+Caméra : `{x, y, h, yaw, pitch, roll, f, cx, cy}` ; `roll` en radians, positif quand l'horizon penche vers le bas à droite de l'écran.
+Tout le calcul d'image se fait sur le téléphone. Aucune image ne sort.
+
+`js/vision.js` (pur, testable sous Node) et `js/vision-worker.js` (Web Worker, ne bloque jamais l'affichage)
+- `new RoadVision()` ; `.analyze({data, width, height}, prior) -> RoadView`, image RGBA réduite de la zone VISIBLE à l'écran ;
+  `prior = {horizonY, vanishX, roll, f}` en pixels de cette image, issu des capteurs (peut être faux de plusieurs degrés)
+- `RoadView = {t, confidence, horizonY, vanishX, roll, lane, curvature, mask?}`, pixels de l'image analysée, `null` si inconnu
+  - `confidence` 0..1 ; en dessous de 0,4 l'affichage ignore le résultat
+  - `lane = {left, right, confidence}` : bords de la voie du véhicule au sol, mètres à droite de l'axe caméra
+    (left < 0 < right en général) pour une hauteur de caméra de 1,3 m ; un seul bord peut être connu
+  - `curvature` en 1/m, positive à droite, valable sur ~10-50 m
+  - `mask = {data: Uint8Array, width, height}` facultatif : 255 = chaussée visible, 0 = autre (véhicule, piéton, capot)
+- worker : reçoit `{id, bitmap, prior}`, répond `{id, view, ms}` ; une seule image en vol ; cadence visée 10 à 15 Hz
+
+`js/pose.js` (pur)
+- `devicePose(alpha, beta, gamma, screenAngle) -> {heading, pitch, roll}` instantané, téléphone tenu en main compris
+- `.mark(t, {f, cx, cy})` fige capteurs et route à la prise de vue ; `.prior(mark)` = attente des capteurs SEULS (l'analyse retient
+  elle-même son écart avec eux ; lui donner la pose corrigée le compterait deux fois) ; `.expected(mark)` = tout compris ;
+  `.road({heading, turning, moving}, t)` à chaque image ; `.shift` = retard de la vidéo, mesuré en marche
+- Le téléphone étant en main, sa rotation n'alimente jamais le `Tracker` en réel (en démo, si : gyroscope de voiture simulé)
+- `new PoseFuser()` ; `.sensors(pose, t)` ; `.vision(view, camAuMomentDeLImage, t)` ; `.current(t) -> {pitch, roll, yawToRoad, laneCenter, laneWidth, curvature, quality}`
+  L'image corrige l'écart entre capteurs et route ; elle est comparée à la pose de l'instant de la capture, pas à celle de l'arrivée du résultat.
+
+`js/vision-loop.js` : `new VisionLoop({onView})` ; `.tick(...)` à chaque image ; une image en vol, cadence adaptée à la durée du calcul,
+abandon après trois pannes du worker : le guidage continue sur les capteurs. Tous les imports et le worker portent le même `?v=`.
+
+Carrefour : la branche n'est désignée au sol que si les branches et les carrefours voisins sont plus écartés que la précision du GPS ;
+sinon elle s'estompe, le panneau et les voies restent. On ne dit jamais dans quelle voie se trouve la voiture.
+
+Tracé : une ligne posée au sol comme dans un jeu vidéo, centrée sur la voie détectée, qui suit la courbure vue dans l'image
+puis rejoint la forme de l'itinéraire au loin ; elle commence devant le capot, s'arrête à l'horizon, et passe derrière les véhicules
+si un masque existe. Si l'image est illisible, elle s'affine et s'estompe au lieu d'affirmer une position fausse.

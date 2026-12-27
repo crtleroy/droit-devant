@@ -1,74 +1,132 @@
-// Surimpression : tapis bleu posé sur la voie, balise de virage type J4, repère de destination.
-// La caméra est à l'origine du repère de Route.ahead (le véhicule) : seuls h, yaw, pitch, f, cx, cy comptent.
-import { toLocal } from './geo.js';
-import { project, projectPolygon } from './projection.js';
+// Surimpression : ligne lumineuse posée sur la voie, comme dans un jeu vidéo, balise de virage type J4, repère de destination.
+// Repère de dessin : origine sous la caméra, axes est et nord. La forme proche vient de l'image (voie, courbure),
+// la forme lointaine de l'itinéraire. Seuls h, yaw, pitch, roll, f, cx, cy de la caméra comptent.
+import { angleDiff, toLocal } from './geo.js?v=4';
+import { project, projectPolygon } from './projection.js?v=4';
 
-const BLUE = '18,84,196';       // tapis, un peu plus lumineux que les panneaux pour rester bleu en transparence
+const BLUE = '0,104,255';       // corps de la ligne
+const DEEP = '6,40,140';        // liseré sombre : garde la ligne lisible sur un sol clair
+const LIGHT = '226,250,255';    // filet clair : la fait briller la nuit
+const GLOW = '40,190,255';
 const SIGN = '#0a4396';         // bleu des panneaux, identique à l'interface
-const START = 1.2;              // premier mètre dessiné devant la caméra
-const REACH = 110;              // portée du tapis en ligne droite, m
-const AFTER = 25;               // au-delà d'une manœuvre, m
-const CHEVRON_GAP = 9;          // m, espacés : la chaussée et les piétons doivent rester visibles
+const START = 7;                // premier mètre dessiné : devant le capot
+const NEAR_START = 4.5;         // m, le temps d'un virage serré
+const REACH = 230;              // m ; au-delà la ligne se confond avec l'horizon
+const HALF = 0.62;              // demi-largeur, m
+const CHEVRON_GAP = 7;          // m, espacés : la chaussée et les piétons doivent rester visibles
 const PASSED = 15;              // la balise reste le temps de finir de tourner, m
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const ramp = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
+const mix = (a, b, t) => a + (b - a) * t;
 
-const states = new WeakMap(); // portée du tapis lissée dans le temps, par tracker
+/** Pose supposée parfaite : démonstration, ou téléphone fixé dans l'axe. */
+const STEADY = { laneCenter: 0, laneTrust: 0, curvature: 0, curveTrust: 0, quality: 1 };
 
-export function drawOverlay(ctx, { cam, tracker, laneOffset, width, height, time }) {
+const states = new WeakMap(); // portée de la ligne lissée dans le temps, par tracker
+
+/**
+ * pose : résultat de PoseFuser.current ; accuracy : précision du GPS en m ;
+ * top : bas du bandeau de guidage en px, pour ne pas glisser la balise dessous ;
+ * mask : {canvas, matrix} chaussée visible (alpha) et sa place à l'écran, facultatif.
+ */
+export function drawOverlay(ctx, { cam, tracker, laneOffset, width, height, time, pose = STEADY, accuracy = 0, mask = null, top = null }) {
   const route = tracker.route;
   if (!route || tracker.offRoute) { states.delete(tracker); return; }
   const view = { ...cam, x: 0, y: 0 };
-  const s = tracker.s;
+  const s = tracker.s, speed = tracker.speed || 0;
   const next = nextStep(route, s);
   const end = reachFor(next, s);
 
-  // Une manœuvre passée libère d'un coup la suite : le tapis s'y déroule progressivement.
+  // Une manœuvre passée libère d'un coup la suite : la ligne s'y déroule progressivement.
   let st = states.get(tracker);
   if (!st || time < st.time || time - st.time > 1 || Math.abs(s - st.s) > 40) st = { end, time, s };
   const dt = time - st.time;
-  st.end = end < st.end ? Math.max(end, st.end - 60 * dt) : Math.min(end, st.end + 45 * dt);
+  st.end = end < st.end ? Math.max(end, st.end - 90 * dt) : Math.min(end, st.end + 90 * dt);
   st.time = time; st.s = s;
   states.set(tracker, st);
 
+  const range = clamp(speed * 13, 160, 400);
+  const line = buildPath(route, s, Math.max(range + 30, st.end - s), laneOffset, pose, next);
+  const sure = branchCertainty(next, accuracy, speed);
+
   ctx.save();
   ctx.lineJoin = 'round';
-  const line = sampleLine(route.ahead(s, st.end - s, laneOffset));
-  line.final = st.end >= route.length; // le tapis s'arrête net à destination
-  if (line.length > 2) drawCarpet(ctx, view, line, s, st.end, next, time, width < height ? 0.78 : 1);
-  drawMarkers(ctx, view, route, s, tracker.speed || 0, laneOffset, width, height);
+  // En plein virage serré, la suite sort vite du cadre : la ligne commence un peu plus près.
+  const tight = route.steps.some((k) => k.kind !== 'arrive' && !isGentle(k) && s > k.s - 14 && s < k.s + 12);
+  st.start = clamp(tight ? NEAR_START : START, (st.start ?? START) - 4 * dt, (st.start ?? START) + 4 * dt);
+  const start = st.start;
+  const marks = { ctx, cam: view, route, line, s, range, laneOffset, sure, width, height, top: top ?? (width < height ? 150 : 124) };
+  drawMarkers({ ...marks, under: true });
+  const paint = (g) => drawLine(g, view, line, { s, start, end: st.end, final: st.end >= route.length, step: next, time, quality: pose.quality, sure });
+  if (st.end - s > start + 2) { if (mask) throughMask(ctx, mask, paint); else paint(ctx); }
+  drawMarkers(marks);
   ctx.restore();
 }
 
 const nextStep = (route, s) => route.steps.find((k) => k.s >= s && k.kind !== 'arrive') || null;
-const isGentle = (step) => step.kind !== 'roundabout' && Math.abs(step.angle) < 0.87; // fourche, insertion : rien ne masque la suite
+/** Fourche, bretelle, insertion : rien ne masque la suite. */
+const isGentle = (step) => step.kind !== 'roundabout' && Math.abs(step.angle) < 0.87;
 
 function reachFor(step, s) {
   if (!step) return s + REACH;
-  // De loin, la rue d'après est cachée par l'immeuble d'angle : on n'en montre que l'amorce.
-  const after = isGentle(step) ? 60 : AFTER - 11 * ramp(step.s - s, 15, 45);
+  // La branche à prendre est montrée en entier ; de loin, l'immeuble d'angle la cache en partie.
+  const after = isGentle(step) ? 110 : 34 - 12 * ramp(step.s - s, 30, 70);
   return Math.min(s + REACH, step.s + after);
 }
 
-/** Ligne du véhicule, adoucie (les points de Route sont espacés de 2 m) et munie de ses normales. */
-function sampleLine(pts) {
-  const out = [];
-  for (let i = 0; i + 1 < pts.length; i++) {
-    const a = pts[Math.max(0, i - 1)], b = pts[i], c = pts[i + 1], d = pts[Math.min(pts.length - 1, i + 2)];
-    const n = Math.hypot(b.x, b.y) < 35 ? 3 : 1;
-    for (let k = 0; k < n; k++) { // Catmull-Rom
-      const t = k / n, t2 = t * t, t3 = t2 * t;
-      const f = (p, q, r, u) => 0.5 * (2 * q + (r - p) * t + (2 * p - 5 * q + 4 * r - u) * t2 + (3 * q - p - 3 * r + u) * t3);
-      out.push({ x: f(a.x, b.x, c.x, d.x), y: f(a.y, b.y, c.y, d.y), s: b.s + (c.s - b.s) * t });
-    }
+/**
+ * A-t-on le droit de désigner une branche au sol ? Non si la branche voisine, ou le carrefour voisin, est plus près
+ * que l'erreur du GPS. Renvoie 0 (non) à 1 (oui) ; le panneau et les voies, eux, restent affichés. Pur.
+ */
+export function branchCertainty(step, accuracy, speed = 0) {
+  if (!step || !(accuracy > 0)) return 1;
+  let sure = 1;
+  if (step.branches?.length) {
+    const out = step.out ?? step.angle;
+    const nearest = Math.min(...step.branches.map((b) => Math.abs(angleDiff(b, out))));
+    const apart = 2 * Math.sin(nearest / 2) * (speed > 18 ? 70 : 25); // écart entre les deux branches, un peu après la séparation
+    sure = ramp(apart / accuracy, 0.6, 1.1);
   }
-  if (pts.length) out.push({ ...pts[pts.length - 1] });
-  for (let i = 0; i < out.length; i++) {
-    const p = out[Math.max(0, i - 1)], q = out[Math.min(out.length - 1, i + 1)], l = Math.hypot(q.x - p.x, q.y - p.y) || 1;
-    out[i].nx = (q.y - p.y) / l; out[i].ny = -(q.x - p.x) / l; // vers la droite
+  if (Number.isFinite(step.clearance)) sure = Math.min(sure, ramp(step.clearance / accuracy, 0.8, 1.6));
+  return sure;
+}
+
+/**
+ * Ligne à suivre, par intégration de la courbure : celle de l'image de près, celle de l'itinéraire au loin et dans
+ * les carrefours. Intégrer évite tout raccord anguleux entre les deux. Exporté pour les tests.
+ */
+export function buildPath(route, s, reach, laneOffset, pose, step) {
+  const end = Math.min(route.length, s + reach);
+  const base = roadHeading(route, s);
+  let v = s, a = base, before = base;
+  // Point de départ : le milieu de la voie vue dans l'image, à droite ou à gauche de la caméra.
+  let x = Math.cos(a) * pose.laneCenter, y = -Math.sin(a) * pose.laneCenter;
+  const out = [];
+  const push = () => out.push({ x, y, s: v, nx: Math.cos(a), ny: -Math.sin(a), a });
+  push();
+  while (v < end - 0.01) {
+    const d = v - s;
+    const h = Math.min(end - v, d < 45 || (step && Math.abs(step.s - v) < 45) ? 1 : 3);
+    const after = route.pointAt(v + h).heading;
+    const turn = angleDiff(after, before);
+    // L'image ne sait pas où l'on tourne : elle cède la place avant la manœuvre.
+    const seen = (pose.curveTrust || 0) * (1 - ramp(d, 35, 75)) * (step ? ramp(step.s - 10 - v, 0, 20) : 1);
+    const da = mix(turn, pose.curvature * h, seen);
+    // La voiture roule à droite de l'axe de la carte : dehors ou dedans, le virage n'a pas la même longueur.
+    const len = Math.max(0.15 * h, h - laneOffset * turn * (1 - seen));
+    x += Math.sin(a + da / 2) * len; y += Math.cos(a + da / 2) * len;
+    a += da; v += h; before = after;
+    push();
   }
   return out;
+}
+
+/** Direction de la route en s, moyennée sur 20 m quand elle est droite : la carte est faite de segments un peu cassés. */
+export function roadHeading(route, s) {
+  const here = route.pointAt(s).heading;
+  const around = [-10, -5, 5, 10].map((o) => angleDiff(route.pointAt(s + o).heading, here));
+  return Math.max(...around.map(Math.abs)) > 0.15 ? here : here + around.reduce((t, v) => t + v, 0) / 5;
 }
 
 /** Point de la ligne à l'abscisse v, décalé de w à droite. */
@@ -87,95 +145,176 @@ function trace(ctx, pts) {
   ctx.closePath();
 }
 
-function drawCarpet(ctx, cam, line, s, end, step, time, HALF) {
-  const from = s + START, last = line[line.length - 1].s;
-  if (last - from < 1) return;
+let sheet = null; // calque réutilisé d'une image à l'autre
+/** Dessine sur un calque, n'en garde que la chaussée visible, puis le pose : la ligne passe derrière les véhicules. */
+function throughMask(ctx, { canvas, matrix }, paint) {
+  const { width, height } = ctx.canvas;
+  sheet ??= document.createElement('canvas');
+  if (sheet.width !== width || sheet.height !== height) { sheet.width = width; sheet.height = height; }
+  const g = sheet.getContext('2d'), m = ctx.getTransform();
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.clearRect(0, 0, width, height);
+  g.setTransform(m); g.lineJoin = 'round';
+  paint(g);
+  g.globalCompositeOperation = 'destination-in'; g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.transform(...matrix);
+  g.drawImage(canvas, 0, 0);
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(sheet, 0, 0); ctx.restore();
+}
+
+function drawLine(ctx, cam, line, { s, start, end, final, step, time, quality, sure }) {
+  const from = s + start, last = Math.min(end, line[line.length - 1].s);
+  if (last - from < 2) return;
   const body = line.filter((p) => p.s > from && p.s < last);
+  // Image illisible : la ligne s'affine et s'estompe. Dans un carrefour elle garde du corps, car là c'est la branche
+  // à prendre qui compte ; si le GPS ne permet pas de la désigner, c'est elle qui s'estompe.
+  const strong = 0.38 + 0.62 * quality;
+  const cross = step && step.s - 12 < last ? step.s - 12 : Infinity;
+  const half = (v) => {
+    const j = cross < Infinity ? ramp(v, cross, cross + 8) : 0, here = mix(0.24, HALF, quality);
+    return mix(here, Math.max(here, 0.45) * mix(0.5, 1, sure), j);
+  };
+
   // Vu de loin, un virage à plat ne fait que quelques pixels. Dès ~70 m on relève donc le bord extérieur du
   // ruban après le carrefour, comme un virage relevé ; il se repose sur la chaussée quand on arrive dessus.
   const bend = step && !isGentle(step) && step.kind !== 'roundabout' && step.s < end ? step : null;
   const togo = bend ? bend.s - s : 0, side = bend ? Math.sign(bend.angle) : 0;
-  const height = bend ? clamp((30 * Math.hypot(togo, 4)) / cam.f, 0.6, 3) * ramp(togo, 12, 40) * (1 - ramp(togo, 65, 80)) : 0;
-  const lift = (v, w) => (height ? height * ramp(v, bend.s - 5, bend.s + 5) * clamp((HALF - side * w) / (2 * HALF), 0, 1.1) : 0);
+  const height = bend ? clamp((30 * Math.hypot(togo, 4)) / cam.f, 0.6, 3) * ramp(togo, 12, 40) * (1 - ramp(togo, 65, 80)) * sure : 0;
+  const lift = (v, w) => (height ? height * ramp(v, bend.s - 5, bend.s + 5) * clamp((half(v) - side * w) / (2 * half(v)), 0, 1.1) : 0);
   const at = (v, w) => ({ ...along(line, v, w), z: lift(v, w) });
-  const strip = (s0, s1, w0, w1) => {
+  /** Bande entre deux bords ; un bord = [fraction de la demi-largeur, supplément en m]. */
+  const strip = (s0, s1, [k0, e0], [k1, e1]) => {
+    if (s1 - s0 < 0.05) return;
     const part = body.filter((p) => p.s > s0 && p.s < s1);
-    const edge = (w) => [at(s0, w), ...part.map((p) => ({ x: p.x + p.nx * w, y: p.y + p.ny * w, z: lift(p.s, w) })), at(s1, w)];
-    trace(ctx, projectPolygon(cam, edge(w0).concat(edge(w1).reverse())));
+    const edge = (k, e) => [
+      at(s0, k * half(s0) + e),
+      ...part.map((p) => { const w = k * half(p.s) + e; return { x: p.x + p.nx * w, y: p.y + p.ny * w, z: lift(p.s, w) }; }),
+      at(s1, k * half(s1) + e)];
+    trace(ctx, projectPolygon(cam, edge(k0, e0).concat(edge(k1, e1).reverse())));
   };
 
-  // Deux morceaux : l'un uni, l'autre estompé par un dégradé à l'écran le long du tracé.
-  const cut = step && step.s < end && !isGentle(step);
-  const fadeA = Math.max(from, Math.min(cut ? Math.max(step.s + 5, end - 13) : s + 38, end - 3)), fadeB = end;
-  const a = project(cam, ...xyz(along(line, fadeA))), b = project(cam, ...xyz(along(line, fadeB)));
-  const fades = !line.final && a && b && fadeA < last && Math.hypot(a.x - b.x, a.y - b.y) > 1;
-  const layer = (rgb, alpha, bands) => {
-    ctx.fillStyle = `rgba(${rgb},${alpha})`; ctx.beginPath();
-    for (const [w0, w1] of bands) strip(from, fades ? fadeA : last, w0, w1);
-    ctx.fill();
-    if (!fades) return;
-    const g = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
-    g.addColorStop(0, `rgba(${rgb},${alpha})`); g.addColorStop(0.6, `rgba(${rgb},${alpha * 0.55})`); g.addColorStop(1, `rgba(${rgb},0)`);
-    ctx.fillStyle = g; ctx.beginPath();
-    for (const [w0, w1] of bands) strip(fadeA, last, w0, w1);
+  // Trois morceaux : la voie actuelle, la branche à prendre, puis la fin en fondu.
+  const sharp = step && step.s < end && !isGentle(step);
+  const fadeA = final ? last : clamp(sharp ? step.s + 16 : step && step.s < end ? step.s + 45 : s + 60, from + 1, last - 1);
+  const mid = sure < 0.95 && cross < fadeA ? Math.max(from, cross) : fadeA;
+  const soften = Math.min(mid + 9, fadeA);
+  const P = (v) => { const p = along(line, v); return project(cam, p.x, p.y, 0); };
+  const p0 = P(from), p1 = P(from + 2.5), a = P(fadeA), b = P(last), m = P(Math.min(mid, s + 60));
+  const long = (p, q) => p && q && Math.hypot(p.x - q.x, p.y - q.y) > 1;
+  const gradient = (p, q, stops, rgb) => {
+    const g = ctx.createLinearGradient(p.x, p.y, q.x, q.y);
+    for (const [t, al] of stops) g.addColorStop(t, `rgba(${rgb},${(al * strong).toFixed(3)})`);
+    return g;
+  };
+  const fill = (style, s0, s1, bands) => {
+    ctx.fillStyle = style; ctx.beginPath();
+    for (const [e0, e1] of bands) strip(s0, s1, e0, e1);
     ctx.fill();
   };
-  // Tout tient dans les bords, blanc doublé de bleu : lisibles sur sol clair comme sombre. Le milieu reste
-  // presque transparent, un piéton ou un vélo ne doit pas être teinté.
-  layer(BLUE, 0.12, [[-HALF, HALF]]);
-  layer(BLUE, 0.92, [[-HALF - 0.12, -HALF + 0.02], [-HALF + 0.13, -HALF + 0.25], [HALF - 0.02, HALF + 0.12], [HALF - 0.25, HALF - 0.13]]);
-  layer('255,255,255', 0.97, [[-HALF, -HALF + 0.15], [HALF - 0.15, HALF]]);
-  if (height > 0.05) { // l'amorce du virage, plus pleine au loin, s'éclaircit en approche : un piéton peut traverser là
-    ctx.fillStyle = `rgba(${BLUE},${((0.1 + 0.35 * ramp(togo, 25, 45)) * Math.min(1, height)).toFixed(3)})`; ctx.beginPath();
-    strip(Math.max(from, bend.s - 3), last - 0.5, -HALF + 0.15, HALF - 0.15); ctx.fill();
-  }
+  const soft = long(p0, m) && p1 ? clamp(Math.hypot(p1.x - p0.x, p1.y - p0.y) / Math.hypot(m.x - p0.x, m.y - p0.y), 0.02, 0.9) : 0;
+  const layer = (rgb, near, far, bands) => {
+    fill(soft ? gradient(p0, m, [[0, 0], [soft, near], [1, far]], rgb) : `rgba(${rgb},${near * strong})`, from, mid, bands);
+    const dim = far * mix(0.3, 1, sure);
+    if (mid < fadeA) { // passage progressif de la voie, sûre, à la branche, supposée
+      const p = P(mid), q = P(soften);
+      fill(long(p, q) ? gradient(p, q, [[0, far], [1, dim]], rgb) : `rgba(${rgb},${(dim * strong).toFixed(3)})`, mid, soften, bands);
+      fill(`rgba(${rgb},${(dim * strong).toFixed(3)})`, soften, fadeA, bands);
+    }
+    if (last - fadeA > 0.5 && long(a, b)) fill(gradient(a, b, [[0, dim], [0.55, dim * 0.6], [1, 0]], rgb), fadeA, last, bands);
+  };
+  layer(GLOW, 0.1, 0.2, [[[-1, -0.55], [1, 0.55]]]);
+  layer(GLOW, 0.16, 0.3, [[[-1, -0.24], [1, 0.24]]]);
+  layer(BLUE, 0.42, 0.78, [[[-1, 0], [1, 0]]]); // plus légère de près : un piéton doit rester visible
+  layer(DEEP, 0.75, 0.6, [[[-1, -0.07], [-1, 0.02]], [[1, -0.02], [1, 0.07]]]);
+  layer(LIGHT, 0.95, 0.95, [[[-1, 0], [-1, 0.11]], [[1, -0.11], [1, 0]]]);
 
-  // Chevrons ancrés au sol : ils défilent avec la route. Une onde lente les parcourt vers l'avant.
-  const D = 0.7, T = 0.55, W = HALF * 0.55;
+  // Chevrons ancrés au sol : ils défilent sous la voiture à sa vitesse réelle. Une onde les parcourt vers l'avant.
   const chevron = (c, alpha, far) => {
-    const p = [at(c, -W), at(c + D * far, 0), at(c, W), at(c + T * far, W), at(c + (D + T) * far, 0), at(c + T * far, -W)];
-    const pts = projectPolygon(cam, p);
+    const H = half(c), W = H * 0.62, D = 0.75 * H / HALF * far, T = 0.6 * H / HALF * far;
+    const pts = projectPolygon(cam, [at(c, -W), at(c + D, 0), at(c, W), at(c + T, W), at(c + D + T, 0), at(c + T, -W)]);
     ctx.beginPath(); trace(ctx, pts);
-    ctx.lineWidth = 2; ctx.strokeStyle = `rgba(${BLUE},${(alpha * 0.8).toFixed(3)})`; ctx.stroke();
     ctx.fillStyle = `rgba(255,255,255,${alpha.toFixed(3)})`; ctx.fill();
   };
-  const stop = bend && height > 0.05 ? bend.s - 4 : last - 2.4;
-  for (let c = Math.ceil((from + 0.6) / CHEVRON_GAP) * CHEVRON_GAP; c < Math.min(stop, s + 75); c += CHEVRON_GAP) {
-    const d = c - s;
-    const wave = 0.5 + 0.5 * Math.cos(d / 9 - time * 3.2);
-    const alpha = (0.42 + 0.22 * wave) * (1 - ramp(d, 40, 75)) * (cut ? 1 - ramp(c, fadeA, fadeB - 1) : 1);
-    if (alpha >= 0.03) chevron(c, alpha, 1 + ramp(d, 12, 50) * 1.3); // étirés au loin, sinon la perspective les écrase
+  const raised = height > 0.05;
+  const stop = raised ? bend.s - 4 : last - 3;
+  for (let c = Math.ceil((from + 1.5) / CHEVRON_GAP) * CHEVRON_GAP; c < Math.min(stop, s + 90); c += CHEVRON_GAP) {
+    const d = c - s, wave = 0.5 + 0.5 * Math.cos(d / 8 - time * 4);
+    const alpha = (0.55 + 0.4 * wave) * (1 - ramp(d, 45, 90)) * strong * (c > cross ? mix(0.3, 1, sure) : 1) * (sharp ? 1 - ramp(c, fadeA, last) : 1);
+    if (alpha >= 0.03) chevron(c, alpha, 1 + ramp(d, 12, 60) * 2.2); // étirés au loin, sinon la perspective les écrase
   }
-  if (height > 0.05) for (let c = bend.s + 2.5; c < last - 3; c += 3) chevron(c, 0.95 * Math.min(1, height) * (1 - ramp(c, last - 6, last)), 1.3);
+  if (raised) for (let c = bend.s + 2.5; c < last - 3; c += 3.2) chevron(c, 0.95 * Math.min(1, height) * strong * (1 - ramp(c, last - 8, last)), 1.3);
 }
-const xyz = (p) => [p.x, p.y, 0];
 
 // ---------------------------------------------------------------- Objets dressés dans la scène
 
-function drawMarkers(ctx, cam, route, s, speed, laneOffset, width, height) {
-  const here = route.pointAt(s);
-  const ox = laneOffset * Math.cos(here.heading), oy = -laneOffset * Math.sin(here.heading);
-  // Point de l'itinéraire dans le repère du véhicule, décalé de w à droite.
+/** under : seulement ce qui passe sous la ligne (les branches à ne pas prendre). */
+function drawMarkers({ ctx, cam, route, line, s, range, laneOffset, sure, width, height, top, under = false }) {
+  const here = route.pointAt(s), start = line[0];
+  // Point de l'axe de la carte à l'abscisse v, décalé de w à droite, calé sur la ligne dessinée.
   const at = (v, w = 0) => {
-    const p = route.pointAt(v), q = toLocal(here, p);
-    return { x: q.x - ox + w * Math.cos(p.heading), y: q.y - oy - w * Math.sin(p.heading), heading: p.heading };
+    if (v >= s) {
+      const p = along(line, v, w - laneOffset);
+      let i = line.findIndex((q) => q.s >= v); if (i < 0) i = line.length - 1;
+      return { x: p.x, y: p.y, heading: line[i].a };
+    }
+    const p = route.pointAt(v), q = toLocal(here, p); // déjà dépassé
+    return {
+      x: q.x + start.x - laneOffset * Math.cos(here.heading) + w * Math.cos(p.heading),
+      y: q.y + start.y + laneOffset * Math.sin(here.heading) - w * Math.sin(p.heading), heading: p.heading,
+    };
   };
-  const range = clamp(speed * 13, 160, 400);
 
   const left = route.length - s;
-  if (left < 180) drawDestination(ctx, cam, at(route.length, laneOffset), 1 - ramp(left, 140, 180), width, height);
+  if (left < 180 && !under) drawDestination(ctx, cam, at(route.length, laneOffset), 1 - ramp(left, 140, 180), width, height);
 
   const step = route.steps.find((k) => k.kind !== 'arrive' && k.s > s - PASSED);
   if (!step || step.s - s > range) return;
+  if (under) { drawOthers(ctx, cam, step, at, step.s - s, sure); return; }
   const d = step.s - s;
   const alpha = Math.min(1 - ramp(d, range - 30, range), 1 - ramp(-d, PASSED - 9, PASSED));
   if (alpha < 0.02) return;
-  // De près, le ruban et le bandeau suffisent : la balise s'efface pour laisser voir le carrefour.
-  const soft = alpha * (0.15 + 0.85 * ramp(d, 12, 32));
-  drawBeacon(ctx, cam, step, at, soft, laneOffset, width, height);
+  // De près, la ligne et le bandeau suffisent : la balise s'efface pour laisser voir le carrefour. Sauf si la branche
+  // sort du cadre, ce qui arrive vite en portrait : il faut alors un rappel du côté où tourner.
+  const turnAt = at(step.s + 6, laneOffset), seen = project(cam, turnAt.x, turnAt.y, 0);
+  const visible = d > -2 && seen && seen.x > 0 && seen.x < width;
+  const soft = alpha * (visible ? 0.15 + 0.85 * ramp(d, 12, 32) : Math.max(0.8, ramp(d, 12, 32)));
+  drawBeacon(ctx, cam, step, at, soft, laneOffset, width, top);
 }
 
-function drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, height) {
+/** Les autres sorties du carrefour : un trait gris court et barré, pour qu'on voie d'un coup laquelle n'est pas la bonne. */
+function drawOthers(ctx, cam, step, at, d, sure) {
+  if (!step.branches?.length || sure < 0.6) return;
+  const alpha = sure * ramp(d, 3, 10) * (1 - ramp(d, 60, 85));
+  if (alpha < 0.05) return;
+  // Centre du carrefour : prolongement de la rue d'arrivée, avant l'arrondi du tracé.
+  const back = Math.min(14, step.s), a = at(step.s - back);
+  const cx = a.x + Math.sin(a.heading) * back, cy = a.y + Math.cos(a.heading) * back;
+  const out = step.out ?? step.angle;
+  ctx.lineCap = 'butt';
+  for (const b of step.branches) {
+    const away = Math.abs(angleDiff(b, out));
+    // On ne marque la branche que là où elle est vraiment séparée de la nôtre.
+    const r0 = Math.max(9, 3.2 / Math.max(0.02, Math.sin(Math.min(away, 1.57))));
+    if (r0 > 60) continue;
+    const dir = a.heading + b, pt = (r) => project(cam, cx + Math.sin(dir) * r, cy + Math.cos(dir) * r, 0);
+    const p = pt(r0), q = pt(r0 + (r0 > 12 ? 14 : 7));
+    if (!p || !q || p.depth < 3 || q.depth < 3) continue;
+    // Tracé à l'écran, d'épaisseur bornée : à plat, une rue de côté ne ferait qu'un pixel.
+    let ux = q.x - p.x, uy = q.y - p.y; const l = Math.hypot(ux, uy) || 1; ux /= l; uy /= l;
+    const size = clamp((0.4 * cam.f) / p.depth, 3.5, 9), len = clamp(l, 16, 60);
+    const ex = p.x + ux * len, ey = p.y + uy * len, mx = p.x + ux * len * 0.6, my = p.y + uy * len * 0.6, bar = size * 1.4;
+    const k = 0.75, bx = (-uy + ux * k) * bar, by = (ux + uy * k) * bar; // barre en biais
+    for (const [color, extra] of [['rgba(13,23,38,.6)', 3], ['rgb(190,197,206)', 0]]) {
+      ctx.globalAlpha = alpha * 0.9; ctx.strokeStyle = color;
+      ctx.lineWidth = size + extra; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(ex, ey); ctx.stroke();
+    }
+    for (const [color, w] of [['rgba(13,23,38,.6)', size * 0.6 + 3], ['rgb(190,197,206)', size * 0.6]]) {
+      ctx.strokeStyle = color; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(mx - bx, my - by); ctx.lineTo(mx + bx, my + by); ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, top) {
   // Angle du carrefour : prolongement de la rue d'arrivée depuis un point situé avant l'arrondi.
   const back = Math.min(14, step.s);
   const a = at(step.s - back), yaw = a.heading, dx = Math.sin(yaw), dy = Math.cos(yaw), rx = dy, ry = -dx;
@@ -193,7 +332,7 @@ function drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, height) {
   let scale = clamp(real, min, max) / real;
   // Au-dessus des toits de voitures, pour ne pas cacher celle qui nous précède. Sous le bandeau de
   // guidage (haut gauche), on descend d'abord la balise, puis on la réduit.
-  const half = (W * scale * real) / 2, room = p.y - (width < height ? 160 : 134);
+  const half = (W * scale * real) / 2, room = p.y - top - 10;
   // Du côté où l'on tourne, sans jamais couvrir le bout de la route ni sortir de l'écran.
   const px = clamp(p.x + turnSide * (half + Math.max(16, 2.4 * real)), half + 8, width - half - 8);
   const aside = laneOffset + (px - p.x) / real;
@@ -207,7 +346,7 @@ function drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, height) {
   const w = W * scale, h = H * scale;
   const S = (u, v) => ({ x: x + rx * (u - 0.5) * w, y: y + ry * (u - 0.5) * w, z: base + v * h }); // u à droite, v en haut
   const poly = (pts, color) => { ctx.fillStyle = color; ctx.beginPath(); trace(ctx, projectPolygon(cam, pts)); ctx.fill(); };
-  ctx.globalAlpha = alpha;
+  ctx.globalAlpha = alpha * (px - half < 330 ? ramp(room, 34, 60) : 1); // pas de place sous le bandeau : on s'en passe
 
   const m = 0.055, mu = (m * h) / w; // filet blanc
   poly([S(-mu, -m), S(1 + mu, -m), S(1 + mu, 1 + m), S(-mu, 1 + m)], 'rgba(10,20,40,.35)');
@@ -267,7 +406,7 @@ function drawDestination(ctx, cam, d, alpha, width, height) {
     for (let i = 0; i < 32; i++) pts.push({ x: d.x + Math.cos(i * Math.PI / 16) * r, y: d.y + Math.sin(i * Math.PI / 16) * r, z: 0 });
     ctx.fillStyle = color; ctx.beginPath(); trace(ctx, projectPolygon(cam, pts)); ctx.fill();
   };
-  disc(1.9, 'rgba(255,255,255,.9)'); disc(1.6, `rgba(${BLUE},.75)`); disc(0.7, 'rgba(255,255,255,.95)');
+  disc(1.9, 'rgba(255,255,255,.9)'); disc(1.6, `rgba(18,84,196,.75)`); disc(0.7, 'rgba(255,255,255,.95)');
   // Épingle : 3 m de haut, jamais moins de 74 px ni plus d'un tiers de l'écran.
   const h = clamp((3 * cam.f) / base.depth, 74, Math.max(74, height * 0.34)), r = h * 0.3, X = base.x, Y = base.y - h + r;
   const drop = (q) => {

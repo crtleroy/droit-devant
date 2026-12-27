@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cameraDirection, OrientationFilter, toFix, cameraErrorKind, judgeFix, CourseFinder, WakeLock } from '../js/sensors.js';
+import { toFix, cameraErrorKind, judgeFix, CourseFinder, WakeLock } from '../js/sensors.js';
 import { shouldCapture, ImageStore } from '../js/collect.js';
 import { parsePhoton, fetchRoute, searchPlaces, bearingsParam } from '../js/services.js';
-import { VoicePlanner, arrowShape, cleanSettings, DEFAULTS, describeError, shownLongSide, RerouteGate, facingAway, guidanceState, UturnWatch } from '../js/app.js';
+import { VoicePlanner, arrowShape, cleanSettings, DEFAULTS, describeError, shownLongSide, signBranches, laneArrows, RerouteGate, facingAway, guidanceState, UturnWatch } from '../js/app.js';
 import { Tracker } from '../js/tracker.js';
 import { parseOsrm } from '../js/route.js';
 import { toLatLon } from '../js/geo.js';
@@ -11,50 +11,21 @@ import { toLatLon } from '../js/geo.js';
 const RAD = Math.PI / 180;
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} ≈ ${b}`);
 
-test('orientation : téléphone vertical, caméra vers le nord, l\'est, puis inclinée', () => {
-  let d = cameraDirection(0, 90, 0);
-  near(d.heading, 0); near(d.pitch, 0);
-  d = cameraDirection(270, 90, 0); // alpha croît dans le sens antihoraire
-  near(d.heading, Math.PI / 2); near(d.pitch, 0);
-  near(cameraDirection(0, 100, 0).pitch, 10 * RAD); // penché en arrière, la caméra vise le ciel
-  near(cameraDirection(0, 0, 0).pitch, -Math.PI / 2); // à plat, elle vise le sol
+test('voix : les voies à prendre sont annoncées tôt sur voie rapide', () => {
+  const step = { kind: 'fork', angle: 0.1, voice: 'Prenez la sortie 12 à droite', lanes: [{ valid: false, indications: [] }, { valid: true, indications: [] }, { valid: true, indications: [] }] };
+  const cue = new VoicePlanner().update({ step, distance: 780, speed: 33, pos: { lat: 48, lon: 2 } });
+  assert.equal(cue, "Dans 800 mètres, prenez la sortie 12 à droite. Prenez l'une des 2 voies de droite");
+  assert.equal(new VoicePlanner().update({ step: { ...step, lanes: null }, distance: 780, speed: 33, pos: { lat: 48, lon: 2 } }), null);
 });
 
-test('orientation : même résultat téléphone en paysage', () => {
-  const d = cameraDirection(0, 0, -90);
-  near(d.pitch, 0); near(d.heading, Math.PI / 2);
-});
-
-test('orientation : incréments de cap positifs à droite, passage par le nord, saut de boussole ignoré', () => {
-  const f = new OrientationFilter();
-  let sum = 0, t = 0;
-  for (let a = 20; a >= -20; a -= 1) sum += f.update((a + 360) % 360, 90, 0, (t += 0.05));
-  near(sum, 40 * RAD, 1e-6);
-  assert.equal(f.update(200, 90, 0, t + 0.05), 0);
-});
-
-const pitchRun = (f) => { let t = 0; return (deg, s, moving) => { for (let i = 0; i < s * 50; i++) f.update(0, 90 + deg, 0, (t += 0.02), moving); }; };
-
-test('orientation : tangage suivi à l\'installation, quasi figé en roulant, recalé lentement à l\'arrêt', () => {
-  const f = new OrientationFilter(), run = pitchRun(f);
-  run(-5, 3, false); run(2, 20, false); // on pose le téléphone
-  near(f.pitch, 2 * RAD, 0.05 * RAD);
-  run(2, 60, true);
-  run(2 - 4, 3, true); // freinage appuyé
-  near(f.pitch, 2 * RAD, 0.15 * RAD);
-  run(2 + 4.57, 20, true); // 20 s dans une côte à 8 %
-  assert.ok(f.pitch < 2.6 * RAD, `côte : ${f.pitch / RAD}°`);
-  run(2, 30, true);
-  run(5, 10, false); // support affaissé : à l'arrêt on y vient, sans précipitation
-  assert.ok(f.pitch > 2.4 * RAD && f.pitch < 3.6 * RAD, `${f.pitch / RAD}°`);
-});
-
-test('orientation : support franchement déplacé suivi même en roulant, tangage gardé après une pause', () => {
-  const f = new OrientationFilter(), run = pitchRun(f);
-  run(0, 30, true); run(20, 3, true);
-  near(f.pitch, 20 * RAD, 0.5 * RAD);
-  f.pause();
-  near(f.pitch, 20 * RAD, 0.5 * RAD);
+test('panneau : une bretelle de quelques degrés s\'écarte franchement de la route quittée', () => {
+  const s = signBranches({ kind: 'fork', angle: 0.1, out: 0.1, branches: [0] });
+  assert.ok(s.angle >= 0.6 && s.ghosts[0] < 0.1);
+  assert.equal(signBranches({ kind: 'fork', angle: -0.1 }).ghosts.length, 1);
+  assert.deepEqual(signBranches({ kind: 'turn', angle: 1.5 }).ghosts, []);
+  assert.match(arrowShape('turn', 1.5, [0, -1.5]).ghost, /^M.*L.*M/);
+  const a = laneArrows({ valid: true, indications: ['straight', 'right'] }, 1.4);
+  assert.deepEqual(a.map((x) => x.main), [false, true]);
 });
 
 test('GPS : position approximative reconnue au bout de 20 s, jamais acceptée', () => {

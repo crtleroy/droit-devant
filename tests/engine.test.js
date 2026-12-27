@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { angleDiff, distance, toLatLon, toLocal } from '../js/geo.js';
 import { focal, horizonY, NEAR, project, projectPolygon } from '../js/projection.js';
-import { formatDistance, parseOsrm, speakDistance } from '../js/route.js';
+import { approachDistance, formatDistance, lanePhrase, parseOsrm, speakDistance, speakLanes } from '../js/route.js';
 import { Tracker } from '../js/tracker.js';
 
 const O = { lat: 48.85, lon: 2.35 };
@@ -435,4 +435,39 @@ test('contresens : ni virage, ni demi-tour demandé, ni lacet, ni tour de rond-p
       }
     }
   }
+});
+
+test('carrefour : voies, branches et carrefour voisin lus dans OSRM, repli propre sans eux', () => {
+  const json = osrm(CITY);
+  assert.deepEqual({ lanes: parseOsrm(json).steps[0].lanes, branches: parseOsrm(json).steps[0].branches }, { lanes: null, branches: [] });
+  const steps = json.routes[0].legs[0].steps, loc = steps[1].maneuver.location;
+  const lane = (valid, ...indications) => ({ valid, indications });
+  // Arrivée vers le nord, cinq branches ; une rue en sens interdit ne compte pas.
+  steps[1].intersections = [{ location: loc, bearings: [0, 40, 90, 180, 290, 330], entry: [true, true, true, false, false, true], in: 3, out: 2,
+    lanes: [lane(false, 'left'), lane(true, 'straight', 'right'), lane(true, 'right')] },
+  { location: [loc[0] + 0.0003, loc[1]], bearings: [0, 90, 270], entry: [true, true, false], in: 2, out: 1 }];
+  const k = parseOsrm(json).steps[0];
+  assert.deepEqual(k.branches.map((b) => Math.round(b / DEG)), [-30, 0, 40]);
+  near(k.out, Math.PI / 2, 1e-6);
+  assert.deepEqual(k.lanes.map((l) => l.valid), [false, true, true]);
+  near(k.clearance, 22, 1);
+  assert.equal(lanePhrase(k.lanes), '2 voies de droite');
+  for (const bad of [{}, { bearings: 'x', in: 0, out: 9, lanes: [null] }, { bearings: [0], in: 0, out: 0, lanes: 3 }]) {
+    steps[1].intersections = [bad];
+    assert.deepEqual(parseOsrm(json).steps[0].lanes, null);
+  }
+  steps[1].intersections = null;
+  assert.deepEqual(parseOsrm(json).steps[0].branches, []);
+});
+
+test('voies en français, et distance de préparation', () => {
+  const l = (t) => [...t].map((c) => ({ valid: c === '1', indications: [] }));
+  assert.equal(lanePhrase(l('0011')), '2 voies de droite');
+  assert.equal(lanePhrase(l('100')), 'voie de gauche');
+  assert.equal(lanePhrase(l('010')), 'voie du milieu');
+  assert.equal(lanePhrase(l('0100')), '2e voie en partant de la gauche');
+  for (const t of ['11', '101', '000']) assert.equal(lanePhrase(l(t)), '');
+  assert.equal(speakLanes(l('001')), 'prenez la voie de droite');
+  assert.equal(speakLanes(l('0100')), 'prenez la deuxième voie en partant de la gauche');
+  assert.equal(approachDistance(10), 120); assert.equal(approachDistance(33), 800);
 });

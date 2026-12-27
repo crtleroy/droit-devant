@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="css/style.css?v=3">
+<link rel="stylesheet" href="css/style.css?v=4">
 </head>
 <body data-screen="loading">
 
@@ -51,7 +51,7 @@
       <button id="see-demo" class="link" type="button">Voir la démo</button>
     </div>
   </div>
-  <p class="credit">Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a> · Version 3</p>
+  <p class="credit">Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a> · Version 4</p>
 </main>
 
 <!-- Navigation et démo -->
@@ -65,6 +65,7 @@
         <div id="hud-street" class="hud-street"></div>
       </div>
     </div>
+    <div id="lanes" class="lanes" role="img" hidden><div id="lanes-row" class="lanes-row"></div><b id="lanes-text"></b></div>
     <p id="status" class="status" role="status" hidden></p>
   </div>
   <div class="tools">
@@ -134,11 +135,6 @@
     <button id="s-close" class="tool plain" type="button" aria-label="Fermer"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
   </div>
   <label class="switch"><span><b>Voix</b><small>Annonce les changements de direction.</small></span><input id="s-voice" type="checkbox" role="switch"></label>
-  <div id="s-view" class="block">
-    <b>Vue de la caméra</b>
-    <small>Si le tracé flotte ou part de travers, alignez-le sur la route.</small>
-    <button id="s-calib" class="btn quiet" type="button">Régler la vue</button>
-  </div>
   <label class="switch"><span><b>Garder des images de la route</b><small id="s-collect-text">Une photo tous les 25 m environ, pour améliorer plus tard le tracé. Les images restent sur ce téléphone, rien n'est envoyé.</small></span><input id="s-collect" type="checkbox" role="switch"></label>
   <div class="block" id="s-images">
     <p id="s-count" role="status"></p>
@@ -148,10 +144,15 @@
     </div>
     <div id="gallery" class="gallery" hidden></div>
   </div>
+  <div id="s-view" class="block">
+    <b>Avancé</b>
+    <small>Le tracé se cale seul sur la route. S'il reste décalé sans jamais se corriger, réglez l'horizon à la main.</small>
+    <button id="s-calib" class="btn quiet" type="button">Régler la vue</button>
+  </div>
   <p class="fine" id="s-privacy">Pour trouver le trajet, votre recherche et votre position sont envoyées aux services publics Photon et OSRM. Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a>.</p>
 </dialog>
 
 <noscript>Droit Devant a besoin de JavaScript pour fonctionner.</noscript>
-<script type="module" src="js/app.js?v=3"></script>
+<script type="module" src="js/app.js?v=4"></script>
 </body>
 </html>

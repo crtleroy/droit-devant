@@ -111,6 +111,7 @@ h1 { display: flex; align-items: center; gap: 10px; font-size: 36px; font-weight
 #arrow { width: 84px; height: 84px; overflow: visible; }
 #arrow .shaft { fill: none; stroke: var(--blanc); stroke-width: 17; stroke-linejoin: round; }
 #arrow .ring { fill: none; stroke: var(--blanc); stroke-width: 11; opacity: .75; }
+#arrow .ghost { fill: none; stroke: #7f9fd0; stroke-width: 10; stroke-linecap: round; }
 #arrow .pole { fill: none; stroke: var(--blanc); stroke-width: 8; stroke-linecap: round; }
 #arrow .thin { fill: none; stroke: var(--blanc); stroke-width: 11; stroke-linecap: round; stroke-linejoin: round; }
 #arrow .head { fill: var(--blanc); }
@@ -119,6 +120,17 @@ h1 { display: flex; align-items: center; gap: 10px; font-size: 36px; font-weight
 .hud-dir { font-size: 23px; font-weight: 700; line-height: 1.1; margin-top: 4px; }
 .hud-street { font-size: 17px; line-height: 1.2; margin-top: 4px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .hud-street:empty, .hud-dist:empty { display: none; }
+/* Voies : les bonnes en blanc plein, les autres éteintes */
+.lanes { margin-top: 8px; padding: 7px 10px; border-radius: 10px; background: rgba(13, 23, 38, .86); color: var(--blanc); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; width: fit-content; max-width: 100%; }
+.lanes b { font-size: 19px; line-height: 1.15; }
+.lanes b:empty { display: none; }
+.lanes-row { display: flex; }
+.lane { width: 38px; height: 44px; padding: 6px 4px; border-left: 2px dashed rgba(255, 255, 255, .35); }
+.lane:first-child { border-left: 0; }
+.lane.good { background: var(--bleu); }
+.lane .shaft { fill: none; stroke: var(--blanc); stroke-width: 15; stroke-linejoin: round; }
+.lane .head { fill: var(--blanc); }
+.lane .dim { opacity: .38; }
 .status { margin-top: 8px; padding: 10px 14px; border-radius: 10px; background: var(--jaune); color: var(--encre); font-weight: 700; line-height: 1.2; }
 
 .tools { position: absolute; top: var(--haut); right: var(--droite); display: grid; gap: 10px; justify-items: end; }
