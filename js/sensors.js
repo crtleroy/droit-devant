@@ -72,20 +72,22 @@ export function cameraErrorKind(e) {
 export class Camera {
   constructor(video) { this.video = video; this.stream = null; this.turn = 0; this.seen = 0; this.time = -1; }
 
-  async start() {
+  /** simple : demande sans dimensions, pour un nouvel essai quand la première est restée sans réponse. */
+  async start({ simple = false } = {}) {
     this.stop();
     const turn = ++this.turn;
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      video: simple ? { facingMode: 'environment' }
+        : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
     });
     // L'utilisateur a pu quitter pendant la demande de permission : ne pas laisser la caméra allumée.
     if (turn !== this.turn) { stream.getTracks().forEach((t) => t.stop()); return false; }
     this.stream = stream;
     this.video.srcObject = stream;
     this.video.hidden = false;
-    await this.video.play().catch(() => {});
-    if (turn !== this.turn) return false;
+    // Sans attendre : sur iPhone, play() peut ne jamais répondre. isLive() relance la lecture au besoin.
+    this.video.play().catch(() => {});
     this.seen = performance.now();
     this.#watch(turn);
     return true;

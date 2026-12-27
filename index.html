@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="css/style.css">
+<link rel="stylesheet" href="css/style.css?v=3">
 </head>
 <body data-screen="loading">
 
@@ -51,7 +51,7 @@
       <button id="see-demo" class="link" type="button">Voir la démo</button>
     </div>
   </div>
-  <p class="credit">Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a></p>
+  <p class="credit">Données © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a> · Version 3</p>
 </main>
 
 <!-- Navigation et démo -->
@@ -103,6 +103,7 @@
     </ul>
     <p id="start-help" class="start-help" role="alert"></p>
     <div class="start-actions">
+      <button id="ask-camera" class="btn main" type="button" hidden>Autoriser la caméra</button>
       <button id="retry" class="btn main" type="button" hidden>Réessayer</button>
       <button id="nocam" class="btn ghost" type="button" hidden>Continuer sans caméra</button>
       <button id="cancel" class="btn ghost" type="button">Annuler</button>
@@ -151,6 +152,6 @@
 </dialog>
 
 <noscript>Droit Devant a besoin de JavaScript pour fonctionner.</noscript>
-<script type="module" src="js/app.js"></script>
+<script type="module" src="js/app.js?v=3"></script>
 </body>
 </html>

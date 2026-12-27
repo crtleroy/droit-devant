@@ -6,7 +6,7 @@ import { Tracker } from './tracker.js';
 import { project, horizonY, focal } from './projection.js';
 import { drawOverlay } from './overlay.js';
 import { searchPlaces, fetchRoute } from './services.js';
-import { Camera, Gps, Orientation, WakeLock, CourseFinder, cameraErrorKind, judgeFix } from './sensors.js';
+import { Camera, Gps, Orientation, WakeLock, CourseFinder, cameraErrorKind, judgeFix } from './sensors.js?v=3';
 import { ImageStore, shouldCapture, grab } from './collect.js';
 
 const RAD = Math.PI / 180;
@@ -305,9 +305,58 @@ function boot() {
     for (const id of ['camera', 'gps', 'route']) $(`w-${id}`).dataset.state = 'none'; // seul le blocage reste affiché
     if (e.wait) setWait(e.wait, 'error', 'À débloquer');
     $('retry').hidden = !e.retry;
+    $('ask-camera').hidden = true;
     $('nocam').hidden = !(e.noCamera && dest);
     setText($('cancel'), 'Retour');
     $('start-title').focus({ preventScroll: true });
+  }
+
+  /** Capteur de mouvement, première question posée car iOS l'exige dans le toucher. Ne bloque jamais la suite. */
+  function askMotion(me) {
+    orientation.start();
+    if (orientationOk) return Promise.resolve();
+    const asked = orientation.requestPermission().then((ok) => {
+      orientationOk = ok;
+      if (me !== session) return;
+      if (ok) orientation.start(); // iOS n'envoie rien aux écouteurs posés avant l'accord
+      else notify('Capteur de mouvement refusé : le tracé sera moins précis dans les virages.', 8);
+    });
+    return Promise.race([asked, new Promise((ok) => setTimeout(ok, 12000))]);
+  }
+  /**
+   * Caméra : si le téléphone ne répond pas, on propose un bouton, car une demande faite dans un toucher
+   * passe mieux sur iPhone. La promesse n'aboutit qu'avec une vraie caméra ou un vrai refus.
+   */
+  function askCamera(me) {
+    return new Promise((ok, ko) => {
+      let stuck = 0;
+      const attempt = (simple) => {
+        $('ask-camera').hidden = true;
+        setWait('camera', 'wait', 'Touchez « Autoriser » si on vous le demande');
+        clearTimeout(stuck);
+        stuck = setTimeout(() => {
+          if (me !== session || mode !== 'start') return;
+          setWait('camera', 'error', 'Le téléphone n\'a pas répondu');
+          setText($('start-help'), isIos
+            ? 'Touchez « Autoriser la caméra ». Si rien ne s\'affiche, ouvrez cette page dans Safari et non dans une autre application.'
+            : 'Touchez « Autoriser la caméra ». Si rien ne s\'affiche, ouvrez cette page dans Chrome.');
+          $('ask-camera').hidden = false;
+          $('nocam').hidden = !dest;
+        }, 6000);
+        camera.start({ simple }).then((ready) => {
+          if (!ready || me !== session) return; // remplacée par un essai plus récent
+          clearTimeout(stuck);
+          $('ask-camera').hidden = $('nocam').hidden = true;
+          setWait('camera', 'ok', 'Prête');
+          ok();
+        }, (e) => {
+          clearTimeout(stuck);
+          ko(Object.assign(new Error('camera'), { kind: cameraErrorKind(e) }));
+        });
+      };
+      $('ask-camera').onclick = () => attempt(true);
+      attempt(false);
+    });
   }
 
   /** Doit être appelé directement par un toucher : rien d'asynchrone avant les demandes de permission. */
@@ -319,26 +368,19 @@ function boot() {
     setText($('start-title'), 'On prépare la route');
     setText($('start-dest'), `Vers ${dest.label}`);
     setText($('start-help'), 'Si le téléphone demande une autorisation, touchez Autoriser.');
-    $('retry').hidden = $('nocam').hidden = true;
+    $('retry').hidden = $('nocam').hidden = $('ask-camera').hidden = true;
     setText($('cancel'), 'Annuler');
     setWait('camera', noCamera ? 'ok' : 'wait', noCamera ? 'Sans image' : 'On allume la caméra');
-    setWait('gps', 'wait', 'On cherche où vous êtes');
+    setWait('gps', 'idle', 'Ensuite');
     setWait('route', 'idle', 'Ensuite');
     if (!isSecureContext || !navigator.geolocation || (!noCamera && !navigator.mediaDevices?.getUserMedia)) { fail('insecure'); return; }
 
-    if (!orientationOk) orientation.requestPermission().then((ok) => {
-      orientationOk = ok;
-      if (me !== session) return;
-      if (ok) orientation.start(); // iOS n'envoie rien aux écouteurs posés avant l'accord
-      else notify('Capteur de mouvement refusé : le tracé sera moins précis dans les virages.', 8);
-    });
+    // Une seule question à la fois : sur iPhone, des demandes simultanées se bloquent entre elles sans rien afficher.
+    const motion = askMotion(me);
     say(' ', 0); // débloque la voix sur iPhone
-    orientation.start();
     wake.start();
-    const cam = noCamera ? Promise.resolve() : camera.start().then(
-      () => { if (me === session) setWait('camera', 'ok', 'Prête'); },
-      (e) => { throw Object.assign(new Error('camera'), { kind: cameraErrorKind(e) }); });
-    const began = performance.now();
+    const cam = motion.then(() => (me !== session || noCamera ? undefined : askCamera(me)));
+    let began = performance.now();
     const seconds = () => (performance.now() - began) / 1000;
     course = new CourseFinder(); lastFix = null;
     const first = new Promise((ok, ko) => {
@@ -351,6 +393,10 @@ function boot() {
         else if (verdict === 'coarse') refuse('gps-coarse');
         else if (verdict === 'none' && ((failing !== null && seconds() - failing >= 15) || seconds() > 60)) refuse('gps-unavailable');
       };
+      const listen = () => {
+      if (me !== session) return;
+      began = performance.now();
+      setWait('gps', 'wait', 'On cherche où vous êtes');
       clearInterval(gpsTimer);
       gpsTimer = setInterval(judge, 1000);
       gps.start((raw) => {
@@ -366,6 +412,8 @@ function boot() {
         failing ??= seconds();
         if (mode === 'start' && !lastFix) setWait('gps', 'wait', 'Toujours rien. Placez-vous à ciel ouvert.');
       });
+      };
+      cam.then(listen, () => {}); // un refus de caméra est traité plus bas
     });
     const route = first.then(async (fix) => {
       if (me !== session) return null;
@@ -786,10 +834,9 @@ function boot() {
     const me = ++session;
     dest = null; withoutCamera = false;
     if (!isSecureContext || !navigator.mediaDevices?.getUserMedia) { startOnlyCamera(); fail('insecure'); return; }
-    if (!orientationOk) orientation.requestPermission().then((ok) => { orientationOk = ok; if (ok && me === session) orientation.start(); });
     startOnlyCamera();
-    orientation.start();
-    camera.start().then((ok) => { if (ok && me === session) show('calib'); }, (e) => { if (me === session) fail(cameraErrorKind(e)); });
+    askMotion(me).then(() => (me === session ? askCamera(me) : null))
+      .then(() => { if (me === session) show('calib'); }, (e) => { if (me === session) fail(e.kind); });
   }
   function startOnlyCamera() {
     show('start');
@@ -797,7 +844,7 @@ function boot() {
     setText($('start-title'), 'On allume la caméra');
     setText($('start-dest'), '');
     setText($('start-help'), 'Si le téléphone demande une autorisation, touchez Autoriser.');
-    $('retry').hidden = $('nocam').hidden = true;
+    $('retry').hidden = $('nocam').hidden = $('ask-camera').hidden = true;
     setText($('cancel'), 'Annuler');
     for (const id of ['camera', 'gps', 'route']) $(`w-${id}`).dataset.state = 'none';
     setWait('camera', 'wait', 'On allume la caméra');
