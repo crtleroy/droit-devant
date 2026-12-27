@@ -14,10 +14,10 @@ ou par un passager.
 
 ## Limites connues
 
-- Essais en ville uniquement, avec un passager qui tient le téléphone. Pas d'autoroute : une sortie ratée est détectée trop tard.
-- Une série de caps GPS faux peut déclencher à tort « Faites demi-tour ».
-- Le panneau virtuel peut masquer un piéton sur le trottoir du côté où l'on tourne.
-- Jamais testé sur un vrai téléphone avant cette première version.
+- Essais en ville uniquement, avec un passager qui tient le téléphone. Une sortie d'autoroute ratée est détectée en 3 à 5 secondes.
+- À 30-40 m d'un virage, le panneau virtuel peut encore cacher la tête d'un piéton sur le trottoir.
+- Si le GPS ne donne ni cap ni vitesse, un départ à contresens n'est pas annoncé.
+- Validé en simulation seulement ; premiers essais sur de vrais téléphones en cours.
 
 ## Essayer sur un ordinateur
 

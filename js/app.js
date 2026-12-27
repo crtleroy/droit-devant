@@ -56,10 +56,30 @@ export class VoicePlanner {
   }
 }
 
-/** La voiture tourne-t-elle le dos à l'itinéraire ? null si on ne peut pas savoir (trop lent, cap inconnu). */
-export function facingAway(tracker, fix) {
+/** Écart entre le cap et l'itinéraire, en radians ; null si on ne peut pas savoir (trop lent, cap inconnu). */
+export function headingGap(tracker, fix) {
   if (fix.heading === null || !((fix.speed ?? tracker.speed) > 3)) return null;
-  return Math.abs(angleDiff(fix.heading, tracker.route.pointAt(tracker.s).heading)) > 1.75;
+  return Math.abs(angleDiff(fix.heading, tracker.route.pointAt(tracker.s).heading));
+}
+
+/** La voiture tourne-t-elle le dos à l'itinéraire ? null si on ne peut pas savoir. */
+export function facingAway(tracker, fix) {
+  const gap = headingGap(tracker, fix);
+  return gap === null ? null : gap > 1.75;
+}
+
+/**
+ * Suivi d'un demi-tour demandé. Pur. Renvoie 'keep' (pas encore fait, ou en train de tourner), 'done' (dans le
+ * bon sens) ou 'left' (parti dans une rue de côté : il faut un autre trajet).
+ */
+export class UturnWatch {
+  constructor() { this.sideways = 0; }
+  update(gap) {
+    if (gap === null) return 'keep'; // un arrêt au feu ne prouve rien
+    if (gap > 1.75) { this.sideways = 0; return 'keep'; }
+    if (gap < 1) return 'done';
+    return ++this.sideways >= 5 ? 'left' : 'keep';
+  }
 }
 
 /** Espace les recalculs : 10 s, puis 20, 40, 60 s tant que le service échoue ou redonne un demi-tour. Temps en s. */
@@ -75,16 +95,18 @@ export class RerouteGate {
  * Ce qu'on a le droit d'affirmer, dans l'ordre de priorité. Pur.
  * lost : la voiture n'est plus sur l'itinéraire ; failed : null, 'network' ou 'service' ; silence : s sans GPS.
  */
-export function guidanceState({ arrived, uturn, lost, failed, silence }) {
+export function guidanceState({ arrived, uturn, back, lost, failed, silence }) {
   if (arrived) return 'arrived';
   if (silence > 10) return 'blind';      // on ne sait plus où l'on est : aucune consigne
   if (uturn) return 'uturn';
+  if (lost && back) return 'back';       // demi-tour fait, on rejoint le départ du trajet
   if (lost) return failed === 'network' ? 'offline' : failed ? 'down' : 'recalc';
   return silence > 4 ? 'estimated' : 'ok';
 }
 
 /** Dessin de la flèche : tige qui monte (d'où l'on vient) puis branche dans la direction à prendre. */
 export function arrowShape(kind, angle = 0) {
+  if (kind === 'straight') return arrowShape('turn', 0);
   if (kind === 'uturn') return arrowShape('turn', -Math.PI);
   if (kind === 'recalc') return { thin: 'M82 50A32 32 0 1 1 70 25', shaft: '', head: 'M60 8L88 24L62 42Z', box: '0 0 100 100' };
   if (kind === 'offline') return { thin: 'M14 40Q50 8 86 40M29 57Q50 39 71 57M50 76V77M18 14L84 88', shaft: '', head: '', box: '0 0 100 100' };
@@ -175,7 +197,7 @@ function boot() {
   let lastFix = null, lastFixAt = 0, resync = false;
   let rerouting = false, gate = new RerouteGate(), failed = null;
   let course = new CourseFinder();
-  let uturn = false, state = 'ok', stateAt = 0, stateSaid = false, uturnSaid = -Infinity, prefix = '';
+  let uturn = false, turnWatch = new UturnWatch(), backUntil = 0, state = 'ok', stateAt = 0, stateSaid = false, uturnSaid = -Infinity, prefix = '';
   let wasMoving = false;          // au dernier point GPS
   let gpsTimer = 0, sleepWarned = false;
   let camRetry = 0, camDelay = 3000, camStarting = false;
@@ -361,7 +383,7 @@ function boot() {
       rerouting = false; failed = null; prefix = ''; wasMoving = false;
       gate = new RerouteGate(performance.now() / 1000, 3); // départ à l'envers : on revérifie vite
       state = 'ok'; uturnSaid = -Infinity; sleepWarned = false; camDelay = 3000;
-      uturn = facingAway(tracker, lastFix) === true;
+      uturn = false; backUntil = 0; // un seul point ne suffit pas à demander un demi-tour
       lastFixAt = performance.now();
       $('finish').hidden = true;
       lastHud = 0;
@@ -389,12 +411,22 @@ function boot() {
     // Retour d'arrière-plan : la voiture a pu avancer beaucoup, on se resitue sur tout l'itinéraire.
     if (resync) { resync = false; tracker = new Tracker(tracker.route); }
     tracker.fix(fix);
+    lastFix = { ...fix, heading: tracker.course }; // seul un cap confirmé par le déplacement sert de preuve
     wasMoving = (fix.speed ?? tracker.speed) > 2;
-    // Demi-tour affiché jusqu'à preuve du contraire : un arrêt au feu ne prouve rien.
-    if (uturn && facingAway(tracker, fix) === false) { uturn = false; gate.result(true); }
+    const gap = headingGap(tracker, lastFix), now = performance.now();
+    if (uturn) {
+      const verdict = turnWatch.update(gap);
+      if (verdict !== 'keep') { uturn = false; gate.result(true); }
+      if (verdict === 'done') {
+        backUntil = now + 20000;
+        // De nouveau sur le tracé et dans le bon sens : on repart sans le doute accumulé pendant la manœuvre.
+        if (tracker.gap < 35) { tracker = new Tracker(tracker.route).adopt(tracker); tracker.fix(lastFix); }
+      }
+    } else if (backUntil && ((gap !== null && gap > 1) || !isLost())) backUntil = 0;
     if (isLost() || uturn) reroute();
     else if (failed) { failed = null; gate.result(true); prefix = 'Vous êtes de retour sur le trajet. '; }
   }
+  function startUturn(on) { if (on && !uturn) turnWatch = new UturnWatch(); uturn = on; }
   const isLost = () => tracker.offRoute || tracker.doubt;
 
   /** Nouvel itinéraire, au plus toutes les 10 s. */
@@ -406,18 +438,20 @@ function boot() {
       if (navigator.onLine === false) throw Object.assign(new Error('hors ligne'), { kind: 'network' });
       const r = readRoute(await fetchRoute(lastFix, dest));
       if (me !== session) return;
-      tracker = new Tracker(r);
+      const silent = !!backUntil;
+      tracker = new Tracker(r).adopt(tracker);
       tracker.fix(lastFix);
-      uturn = facingAway(tracker, lastFix) ?? before;
+      startUturn(facingAway(tracker, lastFix) ?? before);
+      backUntil = 0;
       gate.result(!uturn);
       failed = null;
-      if (!uturn) { notify('Nouvel itinéraire', 4); prefix = 'Nouvel itinéraire. '; }
+      if (!uturn && !silent) { notify('Nouvel itinéraire', 4); prefix = 'Nouvel itinéraire. '; }
     } catch (e) {
       if (me !== session) return;
       failed = e.kind === 'network' ? 'network' : 'service';
       gate.result(false, failed === 'network');
       // Sur le bon tracé mais à contresens : le demi-tour est certain même sans nouveau calcul.
-      if (tracker.wrongWay && tracker.gap < 25) uturn = true;
+      if (tracker.wrongWay && tracker.gap < 25) startUturn(true);
     } finally { if (me === session) rerouting = false; }
   }
   addEventListener('online', () => { if (mode === 'nav' && failed === 'network') { gate.delay = 0; reroute(); } });
@@ -574,13 +608,14 @@ function boot() {
     offline: { icon: 'offline', text: 'Pas de réseau', street: 'Le guidage reprendra tout seul', voice: 'Pas de réseau. Le guidage reprendra tout seul.' },
     down: { icon: 'recalc', text: 'Trajet indisponible', street: 'Le service ne répond pas, je réessaie', voice: 'Le service d\'itinéraire ne répond pas. Je réessaie.' },
     blind: { icon: 'nogps', text: 'GPS perdu', street: 'Le guidage reprendra tout seul', voice: 'Signal GPS perdu. Le guidage reprendra tout seul.' },
+    back: { icon: 'straight', text: 'C\'est bon', street: 'Vous êtes dans le bon sens', voice: 'C\'est bon, vous êtes dans le bon sens.' },
     uturn: { icon: 'uturn', text: 'Faites demi-tour', street: 'Dès que possible, sans danger', voice: 'Faites demi-tour dès que possible.' },
   };
   function readState(now) {
     if (mode === 'demo') return arrived ? 'arrived' : 'ok';
     // À l'arrêt, certains téléphones n'envoient plus de points : ce n'est pas une perte de signal.
     const silence = (now - lastFixAt) / 1000;
-    return guidanceState({ arrived, uturn, lost: isLost(), failed, silence: wasMoving || silence > 40 ? silence : 0 });
+    return guidanceState({ arrived, uturn, back: now < backUntil, lost: isLost(), failed, silence: wasMoving || silence > 40 ? silence : 0 });
   }
   function updateHud(now) {
     const was = state;
@@ -630,7 +665,7 @@ function boot() {
       if (state === 'estimated') msg = 'Signal GPS faible : position estimée.';
       else if (camLostAt && now - camLostAt > 1000) msg = 'Image de la caméra perdue, on la relance.';
       else if (plain) msg = '';
-      else if (!msg && !sleepWarned && !wake.held && !wake.asking) {
+      else if (!msg && !sleepWarned && wake.refused) {
         sleepWarned = true;
         notify(msg = 'L\'écran risque de s\'éteindre. À l\'arrêt, réglez la mise en veille du téléphone sur « Jamais ».', 10);
       } else if (!msg && travelled < 15) msg = 'Démarrez doucement : le tracé se cale en roulant.';

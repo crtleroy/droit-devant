@@ -43,7 +43,12 @@ export class Tracker {
     this._track = []; // [{t, lat, lon}] dernières positions, pour déduire le cap du déplacement
     this._gpsHeading = null;
     this.gap = 0; // distance du dernier point GPS au tracé, m
-    this.doubt = false; // la voiture n'est manifestement plus sur l'itinéraire
+    this.course = null; // dernier cap GPS confirmé par le déplacement réel
+    this._trail = []; // [{t, lat, lon}] positions récentes
+    this._astrayFixes = false; // mauvaise rue
+    this._drift = []; // [{t, lateral, push}] écart de côté après une fourche
+    this._drifted = false; // mauvaise branche
+    this._drifting = false;
     this._odd = 0; // points de suite que l'itinéraire n'explique pas
     this._fine = 0;
     this._crossed = 0;
@@ -61,8 +66,8 @@ export class Tracker {
     if (number(lat) === null || number(lon) === null) return;
     const acc = Math.max(1, number(accuracy) ?? 10);
     const v = number(speed) !== null && speed >= 0 ? speed : null;
-    const course = number(heading);
-    if (!this._started) return this._start({ lat, lon }, acc, v, course);
+    if (!this._started) return this._start({ lat, lon }, acc, v, number(heading));
+    const course = this._confirm(number(heading), { lat, lon }, acc);
     if (acc > MAX_ACCURACY && v === null) return;
 
     const dt = this._sinceFix || 1;
@@ -106,6 +111,7 @@ export class Tracker {
     if (hit.distance < 20) this._apart = false;
     this._course(course, v);
     this._judge({ lat, lon }, hit, acc, course, v);
+    this._judgeFork(hit, acc, course, v, dt);
     this._checkArrival(usable);
   }
 
@@ -124,6 +130,7 @@ export class Tracker {
     this.gap = hit.distance;
     this._started = true;
     this._track = [{ t: this._clock, ...p }];
+    this._trail.push({ t: this._clock, ...p });
     this.s = hit.s;
     this.lateral = hit.lateral;
     this.speed = v !== null && v >= STOPPED ? v : 0;
@@ -235,6 +242,67 @@ export class Tracker {
     if (left < ARRIVAL || (left < 40 && this.speed < 1)) this.arrived = true;
   }
 
+  /** La voiture n'est manifestement plus sur l'itinéraire. */
+  get doubt() {
+    return this._astrayFixes || this._drifted;
+  }
+
+  /** Reprend les positions récentes d'un tracker remplacé, pour savoir tout de suite dans quel sens on roule. */
+  adopt(previous) {
+    const shift = this._clock - previous._clock;
+    this._trail = previous._trail.map((q) => ({ ...q, t: q.t + shift }));
+    this.course = previous.course;
+    return this;
+  }
+
+  /**
+   * Un cap GPS peut être faux plusieurs secondes de suite. On ne le croit que si la position s'est vraiment
+   * déplacée dans ce sens ; sinon null, et personne n'en tire de conclusion.
+   */
+  _confirm(course, p, acc) {
+    const trail = this._trail;
+    while (trail.length && trail[0].t < this._clock - 5) trail.shift();
+    this.course = null;
+    if (acc > MAX_ACCURACY) return null;
+    if (course !== null) {
+      for (let i = trail.length - 1; i >= 0; i--) {
+        const d = toLocal(trail[i], p);
+        if (Math.hypot(d.x, d.y) < Math.max(8, 1.2 * acc)) continue;
+        if (Math.abs(angleDiff(course, Math.atan2(d.x, d.y))) < 1.05) this.course = course;
+        break;
+      }
+    }
+    trail.push({ t: this._clock, ...p });
+    return this.course;
+  }
+
+  /**
+   * Bretelle ou fourche ratée : le cap change trop peu pour alerter. On surveille l'écart de côté, qui doit
+   * grandir ET s'expliquer par le cap : le bruit GPS fait dériver la position, pas les deux ensemble.
+   */
+  _judgeFork(hit, acc, course, v, dt) {
+    const past = this.route.steps.some((k) => k.kind !== 'arrive' && k.kind !== 'roundabout' && Math.abs(k.angle) < 1.05
+      && hit.s > k.s - 40 && hit.s < k.s + 700);
+    if (Math.abs(hit.lateral) < 8 && hit.distance < 10) this._drifted = false;
+    if (!past || this.arrived || this._apart || (v ?? this.speed) < 5) { this._drift = []; this._drifting = false; return; }
+    const angle = course === null ? 0 : angleDiff(course, this.route.pointAt(hit.s).heading);
+    const push = Math.sin(clamp(angle, -1.5, 1.5)) * (v ?? this.speed) * dt;
+    const list = this._drift;
+    list.push({ t: this._clock, lateral: hit.lateral, push });
+    while (list[0].t < this._clock - 7) list.shift();
+    let sum = 0;
+    let soon = false;
+    for (let i = list.length - 1; i > 0; i--) {
+      sum += list[i].push;
+      const grown = hit.lateral - list[i - 1].lateral;
+      const side = Math.sign(grown);
+      const both = Math.min(side * grown, side * sum, side * hit.lateral);
+      if (both > Math.max(6, 1.1 * acc)) soon = true;
+      if (list.length - i >= 2 && both > Math.max(10, 1.6 * acc)) this._drifted = true;
+    }
+    this._drifting = soon;
+  }
+
   /** Deux points de suite inexpliqués : virage raté ou mauvaise rue, bien avant d'être à 35 m du tracé. */
   _judge(p, hit, acc, course, v) {
     if (this.arrived || this._apart || course === null || (v ?? this.speed) <= GPS_HEADING_SPEED || acc > MAX_ACCURACY) return;
@@ -249,10 +317,10 @@ export class Tracker {
         this._corrS = this._crossed = this._wrongWay = 0;
         this._history = [{ t: this._clock, s: place }];
       }
-      if (++this._fine >= 2) this.doubt = false;
+      if (++this._fine >= 2) this._astrayFixes = false;
     } else {
       this._fine = 0;
-      if (++this._odd >= 2) this.doubt = true;
+      if (++this._odd >= 2) this._astrayFixes = true;
     }
   }
 
@@ -286,7 +354,7 @@ export class Tracker {
 
   /** Premier point suspect : trop tôt pour conclure, assez pour se taire. */
   get suspect() {
-    return this.doubt || this._odd > 0;
+    return this.doubt || this._odd > 0 || this._drifting;
   }
 
   /** Contresens confirmé : deux points GPS de suite dos à un itinéraire que rien d'autre n'explique (lacet...). */

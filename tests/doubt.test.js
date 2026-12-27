@@ -20,13 +20,14 @@ function route(points, turns = []) {
   const last = points.length - 1, idx = [0, ...turns, last];
   const steps = idx.map((i, n) => {
     const b = i ? deg(points[i - 1], points[i]) : 0, a = i < last ? deg(points[i], points[i + 1]) : b;
-    return { distance: n < idx.length - 1 ? len(i, idx[n + 1]) : 0, duration: 1, name: `rue ${n}`, maneuver: { type: !i ? 'depart' : i === last ? 'arrive' : 'turn', modifier: ((a - b + 540) % 360) - 180 > 0 ? 'right' : 'left', bearing_before: b, bearing_after: a, location: ll(points[i]) } };
+    const diff = ((a - b + 540) % 360) - 180, soft = Math.abs(diff) < 20;
+    return { distance: n < idx.length - 1 ? len(i, idx[n + 1]) : 0, duration: 1, name: `rue ${n}`, maneuver: { type: !i ? 'depart' : i === last ? 'arrive' : soft ? 'fork' : 'turn', modifier: `${soft ? 'slight ' : ''}${diff > 0 ? 'right' : 'left'}`, bearing_before: b, bearing_after: a, location: ll(points[i]) } };
   });
   return parseOsrm({ code: 'Ok', routes: [{ distance: len(0, last), duration: 100, geometry: { coordinates: points.map(ll) }, legs: [{ steps }] }] });
 }
 
 /** Roule le long de `truth` pendant que le tracker suit `plan`. Bruit GPS corrélé, cap GPS en retard. */
-function follow(plan, truth, { seed, gyro, cruise = 11, sigma = 4, lag = 0.7, until } = {}) {
+function follow(plan, truth, { seed, gyro, cruise = 11, sigma = 4, lag = 0.7, until, badCourse = () => 0 } = {}) {
   const noise = random(seed), tracker = new Tracker(plan), dt = 1 / 30, seen = [];
   let s = 0, v = 0, ex = noise() * sigma, ey = noise() * sigma, next = 0, yaw = truth.pointAt(0).heading;
   const past = [];
@@ -44,8 +45,8 @@ function follow(plan, truth, { seed, gyro, cruise = 11, sigma = 4, lag = 0.7, un
       const late = past[Math.max(0, past.length - 1 - Math.round(lag / dt))];
       const right = [Math.cos(p.heading) * 1.9, -Math.sin(p.heading) * 1.9];
       const f = toLatLon(p, { x: ex + right[0], y: ey + right[1] });
-      tracker.fix({ ...f, accuracy: sigma + 1.5 + Math.abs(noise()), speed: Math.max(0, v + noise() * 0.3), heading: late + noise() * 0.08 });
-      seen.push({ t, s, doubt: tracker.doubt, suspect: tracker.suspect, wrongWay: tracker.wrongWay, off: tracker.offRoute });
+      tracker.fix({ ...f, accuracy: sigma + 1.5 + Math.abs(noise()), speed: Math.max(0, v + noise() * 0.3), heading: late + noise() * 0.08 + badCourse(t) });
+      seen.push({ t, s, doubt: tracker.doubt, suspect: tracker.suspect, wrongWay: tracker.wrongWay, off: tracker.offRoute, uturnless: !tracker.wrongWay });
     }
   }
   return { tracker, seen };
@@ -123,4 +124,43 @@ test('gyroscope : une rotation nulle est une mesure, pas une absence de capteur'
   assert.ok(tr.s > 110 && Math.abs(tr.heading) < 0.5, `cap ${tr.heading}`);
   tr.rotate(null); tr.rotate(NaN);
   assert.ok(Number.isFinite(tr.heading));
+});
+
+test('caps GPS faux de 120° à 180° pendant 3 à 10 s : la position avance, on ne dit rien', () => {
+  const plan = route([[0, 0], [0, 600], [300, 600]], [1]);
+  for (let seed = 1; seed <= 30; seed++) for (const cruise of [6, 11, 25]) {
+    const wrong = ((120 + (seed % 3) * 30) * Math.PI) / 180, long = 3 + (seed % 8);
+    const { seen } = follow(plan, plan, { seed, gyro: seed % 2 === 0, cruise, until: 500, badCourse: (t) => (t > 12 && t < 12 + long ? wrong : 0) });
+    assert.ok(seen.every((x) => !x.doubt && !x.wrongWay && !x.off), `tirage ${seed}, ${cruise} m/s`);
+  }
+});
+
+// Autoroute : sortie à droite qui s'écarte doucement, puis tourne franchement.
+const bend = (x0, y0, a0, a1, len, sign = 1) => { const out = []; let x = x0, y = y0; for (let d = 0; d < len; d += 20) { const a = sign * (a0 + ((a1 - a0) * d) / len); x += 20 * Math.sin(a); y += 20 * Math.cos(a); out.push([x, y]); } return out; };
+const wave = (y) => 60 * Math.sin(y / 500);
+const straight = route([[0, 0], [0, 800], [0, 3000]], [1]);
+const exit = route([[0, 0], [0, 800], ...bend(0, 800, 0.12, 0.9, 500)], [1]);
+const early = route([[0, 0], [0, 600], [3.5, 660], [3.5, 780], ...bend(5, 790, 0.12, 0.9, 500)], []);
+const curvy = route(Array.from({ length: 150 }, (_, i) => [wave(i * 20), i * 20]), [40]);
+
+test('sortie d\'autoroute ratée : reconnue en moins de 6 s à 80, 108 et 130 km/h', () => {
+  let worst = 0, sum = 0, n = 0;
+  for (const cruise of [22, 30, 36]) for (let seed = 1; seed <= 30; seed++) for (const [plan, truth] of [[exit, straight], [straight, exit]]) {
+    const { seen } = follow(plan, truth, { seed, gyro: seed % 2 === 0, cruise, sigma: 3 + (seed % 3), until: 1250 });
+    const cross = seen.find((x) => x.s >= 800), first = seen.find((x) => x.doubt || x.off);
+    assert.ok(first && first.s > 780, `tirage ${seed} ${cruise}`);
+    const late = first.t - cross.t; worst = Math.max(worst, late); sum += late; n++;
+  }
+  if (process.env.VERBOSE) console.log('PIRE', worst, sum / n);
+  assert.ok(worst <= 6, `pire cas ${worst.toFixed(1)} s, moyenne ${(sum / n).toFixed(1)} s`);
+});
+
+test('fourche bien prise : aucun faux positif, même voie quittée tôt ou autoroute courbe', () => {
+  let bad = 0, hush = 0, all = 0;
+  for (const cruise of [14, 25, 36]) for (let seed = 1; seed <= 40; seed++) for (const [plan, truth] of [[exit, exit], [exit, early], [straight, straight], [curvy, curvy]]) {
+    const { seen } = follow(plan, truth, { seed, gyro: seed % 2 === 0, cruise, sigma: 3 + (seed % 4) });
+    bad += seen.filter((x) => x.doubt || x.off).length; hush += seen.filter((x) => x.suspect).length; all += seen.length;
+  }
+  assert.equal(bad, 0, `${bad} faux doutes sur ${all}`);
+  assert.ok(hush / all < 0.02, `${hush} silences sur ${all}`);
 });

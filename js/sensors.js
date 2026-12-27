@@ -169,8 +169,10 @@ export class Orientation {
 
 /** Garde l'écran allumé. Le système peut le relâcher (arrière-plan, batterie) : on redemande. */
 export class WakeLock {
-  constructor() { this.lock = null; this.wanted = false; this.asking = false; }
+  constructor() { this.lock = null; this.wanted = false; this.asking = false; this.refusals = 0; }
   get held() { return !!this.lock && !this.lock.released; }
+  /** Vraiment impossible : fonction absente, ou deux refus de suite. Une demande en cours n'est pas un refus. */
+  get refused() { return !navigator.wakeLock || this.refusals >= 2; }
   async start() {
     this.wanted = true;
     if (this.held || this.asking || document.hidden) return;
@@ -179,12 +181,15 @@ export class WakeLock {
       const lock = await navigator.wakeLock?.request('screen');
       if (!this.wanted) lock?.release().catch(() => {});
       else if (lock) {
-        this.lock = lock;
+        this.lock = lock; this.refusals = 0;
         lock.addEventListener('release', () => { if (this.lock === lock) this.lock = null; if (this.wanted) setTimeout(() => this.wanted && this.start(), 1000); });
       }
-    } catch { /* économie d'énergie ou navigateur ancien : l'interface prévient */ } finally { this.asking = false; }
+    } catch {
+      // Économie d'énergie, le plus souvent. Un refus parce que la page se cache ne compte pas.
+      if (!document.hidden && ++this.refusals < 2) setTimeout(() => { if (this.wanted) this.start(); }, 2000);
+    } finally { this.asking = false; }
   }
-  stop() { this.wanted = false; const l = this.lock; this.lock = null; l?.release().catch(() => {}); }
+  stop() { this.wanted = false; this.refusals = 0; const l = this.lock; this.lock = null; l?.release().catch(() => {}); }
 }
 
 /** Que faire du premier point GPS ? 'ok', 'wait' ou 'coarse' (position approximative seulement). Pur. waited en s. */

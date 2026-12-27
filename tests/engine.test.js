@@ -398,8 +398,9 @@ test('contresens : hors itinéraire, puis retour dans le bon sens', () => {
           });
         };
         tracker.fix({ ...toLatLon(O, { x: 0, y }), accuracy: 5, speed: blind ? null : 0, heading: null });
+        // Le cap GPS doit d'abord être confirmé par un vrai recul : un point de plus à 5 m/s.
         while (!tracker.offRoute && fixes < 20) { go(-5); fixes++; }
-        assert.ok(fixes >= 4 && fixes <= (blind ? 8 : 4), `${label}, départ ${from}, tirage ${seed} : ${fixes} points`);
+        assert.ok(fixes >= 4 && fixes <= (blind ? 8 : 5), `${label}, départ ${from}, tirage ${seed} : ${fixes} points`);
         go(-5);
         assert.equal(tracker.offRoute, true, 'reste hors itinéraire tant que le sens est mauvais');
         for (let i = 0; i < 12; i++) go(8);

@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cameraDirection, OrientationFilter, toFix, cameraErrorKind, judgeFix, CourseFinder } from '../js/sensors.js';
+import { cameraDirection, OrientationFilter, toFix, cameraErrorKind, judgeFix, CourseFinder, WakeLock } from '../js/sensors.js';
 import { shouldCapture, ImageStore } from '../js/collect.js';
 import { parsePhoton, fetchRoute, searchPlaces, bearingsParam } from '../js/services.js';
-import { VoicePlanner, arrowShape, cleanSettings, DEFAULTS, describeError, shownLongSide, RerouteGate, facingAway, guidanceState } from '../js/app.js';
+import { VoicePlanner, arrowShape, cleanSettings, DEFAULTS, describeError, shownLongSide, RerouteGate, facingAway, guidanceState, UturnWatch } from '../js/app.js';
 import { Tracker } from '../js/tracker.js';
 import { parseOsrm } from '../js/route.js';
 import { toLatLon } from '../js/geo.js';
@@ -259,4 +259,32 @@ test('recalcul : sans réseau, on réessaie toutes les 10 s sans espacer', () =>
   const g = new RerouteGate(0);
   for (let i = 0; i < 5; i++) g.result(false, true);
   assert.equal(g.delay, 10);
+});
+
+test('demi-tour : la manœuvre en cours ne déclenche rien, la rue de côté si', () => {
+  const w = new UturnWatch();
+  for (const gap of [3.1, null, 2, 1.5, 1.3]) assert.equal(w.update(gap), 'keep');
+  assert.equal(w.update(0.4), 'done');
+  const side = new UturnWatch();
+  assert.deepEqual([1.5, 1.5, 1.5, 1.5, 1.5].map((g) => side.update(g)).at(-1), 'left');
+  const g = { arrived: false, uturn: false, lost: true, failed: null, silence: 0 };
+  assert.equal(guidanceState({ ...g, back: true }), 'back');
+  assert.equal(guidanceState({ ...g, back: false }), 'recalc');
+});
+
+test('verrou d\'écran : alerte seulement s\'il est absent ou refusé deux fois', async (t) => {
+  const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  t.after(() => { Object.defineProperty(globalThis, 'navigator', nav); delete globalThis.document; });
+  globalThis.document = { hidden: false };
+  const use = (wakeLock) => Object.defineProperty(globalThis, 'navigator', { value: { wakeLock }, configurable: true });
+  use(undefined); assert.equal(new WakeLock().refused, true);
+  use({ request: async () => ({ released: false, addEventListener() {}, release: async () => {} }) });
+  const good = new WakeLock(); const p = good.start();
+  assert.equal(good.refused, false, 'une demande en cours n\'est pas un refus');
+  await p; assert.equal(good.held, true); assert.equal(good.refused, false);
+  use({ request: async () => { throw new Error('non'); } });
+  const bad = new WakeLock();
+  await bad.start(); assert.equal(bad.refused, false);
+  await bad.start(); assert.equal(bad.refused, true);
+  bad.stop();
 });

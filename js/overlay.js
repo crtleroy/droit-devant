@@ -95,7 +95,7 @@ function drawCarpet(ctx, cam, line, s, end, step, time, HALF) {
   // ruban après le carrefour, comme un virage relevé ; il se repose sur la chaussée quand on arrive dessus.
   const bend = step && !isGentle(step) && step.kind !== 'roundabout' && step.s < end ? step : null;
   const togo = bend ? bend.s - s : 0, side = bend ? Math.sign(bend.angle) : 0;
-  const height = bend ? clamp((30 * Math.hypot(togo, 4)) / cam.f, 0.6, 3) * ramp(togo, 6, 20) * (1 - ramp(togo, 65, 80)) : 0;
+  const height = bend ? clamp((30 * Math.hypot(togo, 4)) / cam.f, 0.6, 3) * ramp(togo, 12, 40) * (1 - ramp(togo, 65, 80)) : 0;
   const lift = (v, w) => (height ? height * ramp(v, bend.s - 5, bend.s + 5) * clamp((HALF - side * w) / (2 * HALF), 0, 1.1) : 0);
   const at = (v, w) => ({ ...along(line, v, w), z: lift(v, w) });
   const strip = (s0, s1, w0, w1) => {
@@ -125,8 +125,8 @@ function drawCarpet(ctx, cam, line, s, end, step, time, HALF) {
   layer(BLUE, 0.12, [[-HALF, HALF]]);
   layer(BLUE, 0.92, [[-HALF - 0.12, -HALF + 0.02], [-HALF + 0.13, -HALF + 0.25], [HALF - 0.02, HALF + 0.12], [HALF - 0.25, HALF - 0.13]]);
   layer('255,255,255', 0.97, [[-HALF, -HALF + 0.15], [HALF - 0.15, HALF]]);
-  if (height > 0.05) { // l'amorce du virage, elle, est pleine : elle ne couvre que le carrefour, au loin
-    ctx.fillStyle = `rgba(${BLUE},${(0.6 * Math.min(1, height)).toFixed(3)})`; ctx.beginPath();
+  if (height > 0.05) { // l'amorce du virage, plus pleine au loin, s'éclaircit en approche : un piéton peut traverser là
+    ctx.fillStyle = `rgba(${BLUE},${((0.1 + 0.35 * ramp(togo, 25, 45)) * Math.min(1, height)).toFixed(3)})`; ctx.beginPath();
     strip(Math.max(from, bend.s - 3), last - 0.5, -HALF + 0.15, HALF - 0.15); ctx.fill();
   }
 
@@ -170,7 +170,9 @@ function drawMarkers(ctx, cam, route, s, speed, laneOffset, width, height) {
   const d = step.s - s;
   const alpha = Math.min(1 - ramp(d, range - 30, range), 1 - ramp(-d, PASSED - 9, PASSED));
   if (alpha < 0.02) return;
-  drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, height);
+  // De près, le ruban et le bandeau suffisent : la balise s'efface pour laisser voir le carrefour.
+  const soft = alpha * (0.15 + 0.85 * ramp(d, 12, 32));
+  drawBeacon(ctx, cam, step, at, soft, laneOffset, width, height);
 }
 
 function drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, height) {
@@ -191,29 +193,22 @@ function drawBeacon(ctx, cam, step, at, alpha, laneOffset, width, height) {
   let scale = clamp(real, min, max) / real;
   // Au-dessus des toits de voitures, pour ne pas cacher celle qui nous précède. Sous le bandeau de
   // guidage (haut gauche), on descend d'abord la balise, puis on la réduit.
-  let base = 2.1;
   const half = (W * scale * real) / 2, room = p.y - (width < height ? 160 : 134);
   // Du côté où l'on tourne, sans jamais couvrir le bout de la route ni sortir de l'écran.
   const px = clamp(p.x + turnSide * (half + Math.max(16, 2.4 * real)), half + 8, width - half - 8);
   const aside = laneOffset + (px - p.x) / real;
   const x = ax + rx * aside, y = ay + ry * aside;
-  if (px - half < 330 && room > 30) {
-    const top = room / real + cam.h; // hauteur maximale, m
-    base = clamp(top - H * scale, 1, base);
-    scale = Math.min(scale, Math.max(0.35, (top - base) / H));
-  }
+  // Bas de la balise au-dessus de la tête d'un piéton situé à 10 m ou plus (13 m si le bandeau manque de place).
+  const crowded = px - half < 330 && room > 30;
+  const clear = Math.min(0.065 * cam.f, crowded ? room * 0.45 : Infinity);
+  const base = cam.h + clear / real;
+  if (crowded) scale = Math.min(scale, Math.max(20, room - clear) / (H * real));
 
   const w = W * scale, h = H * scale;
   const S = (u, v) => ({ x: x + rx * (u - 0.5) * w, y: y + ry * (u - 0.5) * w, z: base + v * h }); // u à droite, v en haut
   const poly = (pts, color) => { ctx.fillStyle = color; ctx.beginPath(); trace(ctx, projectPolygon(cam, pts)); ctx.fill(); };
   ctx.globalAlpha = alpha;
 
-  // Pieds jusqu'au sol
-  const foot = 0.045 * Math.min(scale, 3);
-  for (const u of round || gentle ? [0.5] : [0.12, 0.88]) {
-    const q = (o, z) => ({ x: x + rx * ((u - 0.5) * w + o), y: y + ry * ((u - 0.5) * w + o), z });
-    poly([q(-foot, 0), q(foot, 0), q(foot, base), q(-foot, base)], '#8d949b');
-  }
   const m = 0.055, mu = (m * h) / w; // filet blanc
   poly([S(-mu, -m), S(1 + mu, -m), S(1 + mu, 1 + m), S(-mu, 1 + m)], 'rgba(10,20,40,.35)');
   poly([S(0, 0), S(1, 0), S(1, 1), S(0, 1)], '#fff');
