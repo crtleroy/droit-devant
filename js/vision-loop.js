@@ -5,6 +5,7 @@ const MAX_WIDTH = 480, PORTRAIT_WIDTH = 360;
 const FASTEST = 80;       // ms entre deux images : 12 par seconde au plus
 const TIMEOUT = 1500;     // ms sans réponse avant de relancer le worker
 const TRIES = 3;
+const REST = 30000;       // ms de pause après trois pannes de suite, avant un nouvel essai
 
 /** Partie de la vidéo visible à l'écran en « cover », et taille réduite envoyée à l'analyse. Pur. */
 export function visibleCrop(width, height, videoW, videoH) {
@@ -18,12 +19,10 @@ export class VisionLoop {
   /** onView(view, mark, t) ; tout est en secondes sauf les délais internes. */
   constructor({ onView, makeWorker }) {
     this.onView = onView;
-    this.makeWorker = makeWorker ?? (() => new Worker(new URL('./vision-worker.js?v=4', import.meta.url), { type: 'module' }));
+    this.makeWorker = makeWorker ?? (() => new Worker(new URL('./vision-worker.js?v=5', import.meta.url), { type: 'module' }));
     this.worker = null; this.pending = null; this.id = 0; this.sentAt = -Infinity;
     this.failures = 0; this.ms = 0; this.canvas = null;
   }
-
-  get off() { return this.failures >= TRIES; }
 
   /**
    * À appeler à chaque image affichée. source : vidéo ; calm : voiture arrêtée ; makeShot() -> {crop, mark, prior} :
@@ -32,7 +31,7 @@ export class VisionLoop {
   tick(now, source, makeShot, calm = false) {
     if (this.pending) { if (now - this.sentAt > TIMEOUT) this.#fail(); return; }
     // Au plus la moitié du temps d'un cœur : le téléphone filme déjà et chauffe.
-    if (this.off || now - this.sentAt < Math.max(calm ? 250 : FASTEST, 2 * this.ms)) return;
+    if (now - this.sentAt < Math.max(calm ? 250 : FASTEST, 2 * this.ms)) return;
     this.sentAt = now;
     try {
       if (!this.worker) this.#open();
@@ -62,13 +61,14 @@ export class VisionLoop {
       if (worker !== this.worker || !shot || data?.id !== shot.id) return;
       this.pending = null;
       this.ms += ((data.ms || 0) - this.ms) * 0.2;
-      if (data.view) this.failures = 0; else if (data.error) this.failures++;
+      if (data.view) this.failures = 0; else if (data.error && ++this.failures >= TRIES) this.#fail();
       this.onView(data.view, shot.mark, performance.now() / 1000);
     };
     worker.onerror = () => { if (worker === this.worker) this.#fail(); };
   }
 
-  #fail() { this.failures++; this.stop(); this.sentAt = performance.now() + 1000 * this.failures; }
+  /** Une panne passagère (mémoire, chaleur) ne doit pas priver tout un trajet de l'analyse : on réessaie toujours. */
+  #fail() { this.failures++; this.stop(); this.sentAt = performance.now() + (this.failures >= TRIES ? REST : 1000 * this.failures); }
 
   stop() { this.worker?.terminate(); this.worker = null; this.pending = null; }
   /** Nouveau départ : on redonne sa chance à l'analyse. */

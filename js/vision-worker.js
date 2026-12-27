@@ -1,7 +1,7 @@
 // Lecture de la route hors du fil d'affichage.
 // Reçoit {id, bitmap, prior} (ou {id, image: ImageData, prior} si OffscreenCanvas manque), répond {id, view, ms}.
 // {reset: true} oublie le suivi. En cas d'échec : view = null et `error`, l'affichage continue sur les capteurs.
-import { RoadVision } from './vision.js?v=4';
+import { RoadVision } from './vision.js?v=5';
 
 const vision = new RoadVision();
 let canvas = null;

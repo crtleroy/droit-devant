@@ -1,6 +1,6 @@
 // Capteurs du téléphone : caméra arrière, GPS, orientation, écran allumé.
-import { toLocal } from './geo.js?v=4';
-import { devicePose } from './pose.js?v=4';
+import { toLocal } from './geo.js?v=5';
+import { devicePose } from './pose.js?v=5';
 
 const RAD = Math.PI / 180;
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));

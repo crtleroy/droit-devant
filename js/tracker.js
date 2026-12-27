@@ -1,5 +1,5 @@
 // Recalage : position le long de l'itinéraire et cap, à partir du GPS (1 Hz), du gyroscope et de la route.
-import { angleDiff, toLocal } from './geo.js?v=4';
+import { angleDiff, toLocal } from './geo.js?v=5';
 
 const JUMP = 40; // écart au-delà duquel on se recale d'un coup, m
 const OFF_ROUTE = 35; // distance minimale au tracé pour douter, m
@@ -14,6 +14,7 @@ const GPS_HEADING_SPEED = 2.5; // vitesse à partir de laquelle le cap GPS a un 
 const HOLD = 15; // durée d'estime à vitesse constante sans GPS, s
 const FADE = 5; // puis constante de temps du ralentissement, s
 const ARRIVAL = 25; // m
+const FORK_WATCH = 350; // après une fourche, distance au bout de laquelle le silence du GPS vaut accord, m
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const number = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -49,6 +50,8 @@ export class Tracker {
     this._drift = []; // [{t, lateral, push}] écart de côté après une fourche
     this._drifted = false; // mauvaise branche
     this._drifting = false;
+    this._fork = null; // {step, base, good, sure} vérification de la branche prise
+    this._sides = []; // écarts latéraux récents, avant la fourche
     this._odd = 0; // points de suite que l'itinéraire n'explique pas
     this._fine = 0;
     this._crossed = 0;
@@ -112,6 +115,7 @@ export class Tracker {
     this._course(course, v);
     this._judge({ lat, lon }, hit, acc, course, v);
     this._judgeFork(hit, acc, course, v, dt);
+    this._checkBranch(hit, acc, course);
     this._checkArrival(usable);
   }
 
@@ -301,6 +305,64 @@ export class Tracker {
       if (list.length - i >= 2 && both > Math.max(10, 1.6 * acc)) this._drifted = true;
     }
     this._drifting = soon;
+  }
+
+  /** Fourche, bretelle ou léger virage à un embranchement tout juste franchi : la voiture a pu prendre l'autre branche. */
+  _passedFork(s) {
+    const steps = this.route.steps;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const k = steps[i];
+      if (k.s >= s || k.kind === 'arrive') continue;
+      const split = k.kind === 'fork' || (k.kind === 'turn' && Math.abs(k.angle) < 0.6 && k.branches?.length);
+      return split && s < k.s + FORK_WATCH ? k : null;
+    }
+    return null;
+  }
+
+  /** Fourche franchie dont on ne sait pas encore si la bonne branche a été prise ; sinon null. */
+  get pending() {
+    if (this.arrived) return null;
+    const k = this._passedFork(this.s);
+    return k && !(this._fork?.step === k && this._fork.sure) ? k : null;
+  }
+
+  /**
+   * La branche est confirmée quand la voiture suit notre tracé et non la branche voisine : par le cap dès qu'ils
+   * diffèrent assez, et par la position dès qu'elles sont plus écartées que l'erreur du GPS.
+   */
+  _checkBranch(hit, acc, course) {
+    const k = this._passedFork(hit.s);
+    if (!k) {
+      this._sides.push(hit.lateral);
+      if (this._sides.length > 5) this._sides.shift();
+      return;
+    }
+    if (this._fork?.step !== k) {
+      const past = [...this._sides].sort((a, b) => a - b);
+      this._fork = { step: k, base: past.length ? past[past.length >> 1] : 0, good: 0, sure: false };
+      this._sides = [];
+    }
+    const me = this._fork;
+    if (me.sure) return;
+    const out = k.out ?? k.angle;
+    const others = k.branches?.length ? k.branches : [Math.abs(out) > 0.04 ? 0 : 0.1];
+    const near = others.reduce((a, b) => (Math.abs(angleDiff(b, out)) < Math.abs(angleDiff(a, out)) ? b : a));
+    const other = this.route.pointAt(k.s - 20).heading + near;
+    const here = this.route.pointAt(hit.s);
+    const d = toLocal(this.route.pointAt(k.s), here);
+    const apart = d.x * Math.cos(other) - d.y * Math.sin(other); // notre tracé, à droite de la branche voisine
+    const spread = angleDiff(here.heading, other);
+    let vote = 0;
+    if (course !== null && Math.abs(spread) > 0.07) {
+      const share = angleDiff(course, other) / spread; // 1 : dans notre axe, 0 : dans celui de l'autre
+      if (share > 0.65) vote++; else if (share < 0.35) vote -= 2;
+    }
+    if (Math.abs(apart) > Math.max(8, 1.6 * acc)) {
+      const slip = -(hit.lateral - me.base) / apart; // 0 : sur notre tracé, 1 : sur l'autre branche
+      if (slip < 0.35) vote += 2; else if (slip > 0.6) vote -= 2;
+    }
+    me.good = vote > 0 ? me.good + vote : vote < 0 ? 0 : me.good;
+    if (me.good >= 3) me.sure = true;
   }
 
   /** Deux points de suite inexpliqués : virage raté ou mauvaise rue, bien avant d'être à 35 m du tracé. */

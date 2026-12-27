@@ -112,7 +112,9 @@ test('fusion : mesures incohérentes ou absentes sans effet', () => {
   const f = new PoseFuser();
   f.sensors(null, 0); f.road({ heading: 1 }, 0);
   assert.equal(f.vision(null, f.mark(0, LENS), 0), false);
-  assert.ok(Object.values(f.current(0)).every(Number.isFinite));
+  const { lost, ...numbers } = f.current(0);
+  assert.equal(lost, false);
+  assert.ok(Object.values(numbers).every(Number.isFinite));
   near(f.current(0).yawToRoad, 0);
 });
 
@@ -122,21 +124,27 @@ test('zone visible : même cadrage que « cover »', () => {
   assert.equal(visibleCrop(844, 390, 1280, 720).w, 480);
 });
 
-test('boucle d\'analyse : worker impossible, on abandonne après trois essais', () => {
+test('boucle d\'analyse : worker impossible, trois essais, une pause, puis on réessaie', () => {
   globalThis.document = { createElement: () => ({ getContext: () => ({ drawImage() {} }) }) };
-  const loop = new VisionLoop({ onView() {}, makeWorker() { throw new Error('non'); } });
-  for (let t = 0; t < 1e5; t += 1000) loop.tick(performance.now() + t, {}, () => ({}));
-  delete globalThis.document;
-  assert.equal(loop.off, true);
+  const clock = performance.now, tries = [];
+  let now = 0;
+  performance.now = () => now;
+  try {
+    const loop = new VisionLoop({ onView() {}, makeWorker() { tries.push(now); throw new Error('non'); } });
+    for (; now < 80000; now += 100) loop.tick(now, {}, () => ({}));
+  } finally { performance.now = clock; delete globalThis.document; }
+  assert.equal(tries.length, 5);
+  assert.ok(tries[2] < 5000, `trois essais rapprochés ${tries}`);
+  assert.ok(tries[3] - tries[2] >= 30000 && tries[3] - tries[2] < 31000 && tries[4] - tries[3] >= 30000);
 });
 
 test('ligne : courbure de l\'image de près, itinéraire dans le carrefour', () => {
   const route = parseOsrm(new Sim().osrm), step = route.steps[0];
-  const pose = { laneCenter: 0.5, curvature: 0.01, curveTrust: 1, quality: 1 };
+  const pose = { laneCenter: 0.5, curvature: 0.005, curveTrust: 1, quality: 1 };
   const s = step.s - 60, line = buildPath(route, s, 95, 1.9, pose, step);
   near(line[0].x, 0.5, 0.05);
   const p = line.find((q) => q.s >= s + 30);
-  near(p.x, 0.5 + 0.01 * 30 * 30 / 2, 0.6);
+  near(p.x, 0.5 + 0.005 * 30 * 30 / 2, 0.6);
   near(line.at(-1).a - line.find((q) => q.s >= step.s - 12).a, step.angle, 0.1, 'le virage est entier');
   const bare = buildPath(route, s, 95, 1.9, { ...pose, laneCenter: 0, curveTrust: 0 }, step), ref = route.ahead(s, 95, 1.9).at(-1);
   near(bare.at(-1).x, ref.x, 1.5); near(bare.at(-1).y, ref.y, 1.5);
@@ -151,4 +159,35 @@ test('branche désignée au sol seulement si le GPS permet de la distinguer', ()
   assert.equal(branchCertainty(ramp, 5, 30), 1);
   assert.ok(branchCertainty(ramp, 12, 30) < 0.2);
   assert.equal(branchCertainty(null, 50), 1);
+});
+
+test('ligne : une courbure lue sur la glissière ne l\'entraîne pas hors de la route', () => {
+  const route = parseOsrm(new Sim().osrm), s = route.steps[0].s - 60;
+  const off = (curvature, speed) => buildPath(route, s, 45, 1.9, { laneCenter: 0, curvature, curveTrust: 1, quality: 1 }, route.steps[0], { speed }).find((q) => q.s >= s + 40).x;
+  assert.ok(Math.abs(off(0.012, 28)) < 1.6, `${off(0.012, 28)}`);
+  assert.ok(Math.abs(off(0.012, 28)) < 0.25 * 0.012 * 800);
+  near(off(0.001, 28), 0.8, 0.3, 'une courbure plausible est suivie');
+});
+
+test('ligne : depuis une voie non confirmée, elle reste dans la voie au lieu de couper vers la branche', () => {
+  const route = parseOsrm(new Sim().osrm), step = route.steps[0], s = step.s - 30;
+  const line = buildPath(route, s, 60, 1.9, { laneCenter: 0, curvature: 0, curveTrust: 0, quality: 1 }, step, { stay: step.s - 15 });
+  assert.ok(Math.max(...line.map((p) => Math.abs(p.x))) < 1.7);
+});
+
+test('fusion : téléphone relevé après une pause à plat, rien n\'est montré avant d\'avoir relu la route', () => {
+  const { f } = run(() => ({ pitch: 0, roll: 0, yaw: 0 }));
+  assert.ok(f.current(12).quality > 0.8 && !f.current(12).lost);
+  let t = 12;
+  const go = (until, pitch, heading) => { for (; t < until; t += 1 / 60) { f.sensors({ pitch, roll: 0, heading }, t); f.road({ heading: 0, moving: true }, t); } };
+  go(15, -80 * RAD, 1);
+  assert.ok(f.current(t).lost && f.current(t).quality === 0);
+  go(16, 0, 2.2); // cap perdu pendant que le téléphone était à plat
+  assert.ok(f.current(t).lost && f.current(t).quality === 0, 'l\'ancienne confiance ne revient pas');
+  near(f.current(t).yawToRoad, 0, 0.05, 'remis dans l\'axe');
+  const view = { confidence: 0.9, horizonY: LENS.cy, vanishX: LENS.cx, roll: 0 };
+  for (let i = 0; i < 6; i++) { const m = f.mark(t, LENS); go(t + 0.1, 0, 2.2); f.vision(view, m, t); }
+  assert.ok(!f.current(t).lost);
+  // Aucun marquage à relire : au bout de quelques secondes on fait avec les capteurs.
+  go(20, -80 * RAD, 1); go(27, 0, 1); assert.ok(!f.current(t).lost);
 });

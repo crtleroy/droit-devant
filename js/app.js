@@ -1,15 +1,16 @@
 // Écrans, HUD, réglages, voix et boucle d'affichage.
-import { DEMO_ONLY } from './config.js?v=4';
-import { distance as meters, angleDiff } from './geo.js?v=4';
-import { parseOsrm, formatDistance, speakDistance, lanePhrase, speakLanes, approachDistance } from './route.js?v=4';
-import { Tracker } from './tracker.js?v=4';
-import { project, horizonY, focal, vanishingPoint } from './projection.js?v=4';
-import { drawOverlay, roadHeading } from './overlay.js?v=4';
-import { PoseFuser } from './pose.js?v=4';
-import { VisionLoop, visibleCrop } from './vision-loop.js?v=4';
-import { searchPlaces, fetchRoute } from './services.js?v=4';
-import { Camera, Gps, Orientation, WakeLock, CourseFinder, cameraErrorKind, judgeFix } from './sensors.js?v=4';
-import { ImageStore, shouldCapture, grab } from './collect.js?v=4';
+import { DEMO_ONLY } from './config.js?v=5';
+import { distance as meters, angleDiff } from './geo.js?v=5';
+import { parseOsrm, formatDistance, speakDistance, lanePhrase, speakLanes, approachDistance } from './route.js?v=5';
+import { Tracker } from './tracker.js?v=5';
+import { project, horizonY, focal, vanishingPoint } from './projection.js?v=5';
+import { drawOverlay, roadHeading } from './overlay.js?v=5';
+import { PoseFuser } from './pose.js?v=5';
+import { LaneGuide } from './lanes.js?v=5';
+import { VisionLoop, visibleCrop } from './vision-loop.js?v=5';
+import { searchPlaces, fetchRoute } from './services.js?v=5';
+import { Camera, Gps, Orientation, WakeLock, CourseFinder, cameraErrorKind, judgeFix } from './sensors.js?v=5';
+import { ImageStore, shouldCapture, grab } from './collect.js?v=5';
 
 const RAD = Math.PI / 180;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -226,9 +227,15 @@ function boot() {
   let mask = null;                // dernière chaussée visible {canvas, w, cam, at}
   const vision = new VisionLoop({
     onView(view, mark, t) {
-      if (fuser.vision(view, mark, t)) mask = view.mask ? keepMask(view.mask, mark, t) : null;
+      const taken = fuser.vision(view, mark, t);
+      if (taken) { guide.view(view, t); if (view.ahead) lead = { distance: view.ahead.distance, t, shown: lead?.shown ?? view.ahead.distance }; }
+      if (taken) mask = view.mask ? keepMask(view.mask, mark, t) : null;
     },
   });
+  const guide = new LaneGuide(); // la voiture est-elle dans une voie qui mène à la prochaine manœuvre ?
+  let lead = null;                // véhicule qui précède {distance, t, shown}
+  let unsureStep = null;          // dernière fourche approchée sans que la bonne voie soit confirmée
+  let lateStep = null;            // manœuvre abandonnée : trop tard pour se rabattre
   const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
   let mode = 'loading';           // loading, home, demo, start, nav, calib
@@ -290,7 +297,7 @@ function boot() {
   }
   const notify = (text, seconds = 6) => { note = { text, until: performance.now() + seconds * 1000 }; };
 
-  function release() { clearInterval(gpsTimer); camera.stop(); gps.stop(); orientation.stop(); vision.reset(); mask = null; wake.stop(); }
+  function release() { clearInterval(gpsTimer); camera.stop(); gps.stop(); orientation.stop(); vision.reset(); mask = lead = null; wake.stop(); }
 
   // — Démo : même chaîne que le réel, capteurs simulés —
   function newDemo() {
@@ -314,7 +321,7 @@ function boot() {
     const me = ++session;
     wake.start();
     say('C\'est parti. Suivez le tracé.');
-    try { sim ??= new (await import('./sim.js?v=4')).Sim(); } catch {
+    try { sim ??= new (await import('./sim.js?v=5')).Sim(); } catch {
       if (me === session) { show('home'); setText($('search-msg'), 'La démo n\'a pas pu se charger. Vérifiez votre connexion.'); }
       return;
     }
@@ -583,15 +590,33 @@ function boot() {
   const shotTime = (now) => camera.shownAt(now) / 1000 + fuser.shift;
   /** Caméra et confiance au moment où l'image affichée a été prise. */
   function look(now) {
-    const heading = roadHeading(tracker.route, tracker.s);
+    const heading = roadNow();
     // Sans image, rien à épouser : vue fixe, téléphone supposé dans l'axe.
-    if (document.body.classList.contains('no-camera')) return { cam: { ...lens(), yaw: heading }, pose: undefined };
+    if (document.body.classList.contains('no-camera')) return { cam: { ...lens(), yaw: heading }, pose: undefined, heading };
     const { route, s } = tracker;
     fuser.offset = { pitch: settings.horizon * RAD, yaw: settings.mount * RAD };
-fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) }, now / 1000);
+    fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) }, now / 1000);
     const pose = fuser.current(shotTime(now));
     const cam = { ...lens(), pitch: pose.pitch, roll: pose.roll, yaw: heading + pose.yawToRoad };
-    return { cam, pose };
+    return { cam, pose, heading };
+  }
+  /** Direction de la route où l'on roule. Sortie manquée : la voiture va tout droit, l'itinéraire non. */
+  function roadNow() {
+    const { route, s } = tracker;
+    return roadHeading(route, lateStep && route.steps.includes(lateStep) ? Math.min(s, lateStep.s - 20) : s);
+  }
+  /** Voie, véhicule de devant, branche en attente : ce qui limite la ligne. */
+  function limits(now, dt) {
+    const t = now / 1000, step = tracker.route.steps.find((k) => k.s >= tracker.s && k.kind !== 'arrive') ?? null;
+    if (lateStep && (!tracker.route.steps.includes(lateStep) || (tracker.s > lateStep.s && !tracker.pending) || (step === lateStep && guide.out.state === 'good'))) lateStep = null;
+    // Sans image, aucune voie ne sera jamais confirmée : le tracé n'est alors qu'un schéma, montré en entier.
+    const out = document.body.classList.contains('no-camera') ? { state: 'free', side: 0, fast: false } : guide.update({ step, distance: step ? step.s - tracker.s : Infinity, speed: tracker.speed }, t);
+    if (out.state === 'late') lateStep = step;
+    if (step && out.fast) unsureStep = out.state === 'good' ? null : step;
+    if (lead && t - lead.t > 0.8) lead = null;
+    if (lead) lead.shown += (lead.distance - lead.shown) * Math.min(1, dt * 6);
+    const pending = tracker.pending, unsure = !!pending && pending === unsureStep;
+    return { guide: lateStep && out.state === 'free' ? { state: 'late', side: 0, fast: true, unsure } : { ...out, unsure }, ahead: lead?.shown ?? null, pending: !!pending };
   }
   /** Envoie au besoin l'image affichée à l'analyse, avec la pose qu'avait le téléphone quand elle a été prise. */
   let restarts = 0;
@@ -617,7 +642,7 @@ fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) },
   }
   function maskFor(cam, now) {
     if (!mask || now / 1000 - mask.t > 0.5) return null;
-    const v = vanishingPoint(cam, cam.yaw - roadHeading(tracker.route, tracker.s)), a = cam.roll - mask.roll;
+    const v = vanishingPoint(cam, cam.yaw - roadNow()), a = cam.roll - mask.roll;
     const c = Math.cos(a), q = Math.sin(a), k = mask.scale;
     return { canvas: mask.canvas, matrix: [c * k, q * k, -q * k, c * k, v.x - c * mask.x + q * mask.y, v.y - q * mask.x - c * mask.y] };
   }
@@ -633,7 +658,7 @@ fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) },
   }
   function paintRoute(cam, time, extra) {
     ctx.save();
-    drawOverlay(ctx, { cam, tracker, laneOffset: 1.9, width: W, height: H, time, accuracy: lastFix?.accuracy, top: bannerBottom, ...extra });
+    drawOverlay(ctx, { cam, tracker, laneOffset: 1.9, width: W, height: H, time, accuracy: lastFix?.accuracy, top: bannerBottom, tools: toolsBox, ...extra });
     ctx.restore();
   }
   function collect(source, speed) {
@@ -710,9 +735,9 @@ fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) },
       }
       if (mode === 'nav') {
         if (!document.body.classList.contains('no-camera')) collect($('video'), tracker.speed);
-        const { cam, pose } = look(now);
+        const bounds = limits(now, dt), { cam, pose, heading } = look(now);
         if (!suspended) watchRoad(now);
-        if (state === 'ok' || state === 'estimated' || state === 'arrived') paintRoute(cam, now / 1000, { pose, mask: maskFor(cam, now) });
+        if (state === 'ok' || state === 'estimated' || state === 'arrived') paintRoute(cam, now / 1000, { pose, heading, mask: maskFor(cam, now), ...bounds });
       } else if (mode === 'calib') drawCalib(now);
     }
     if ((mode === 'demo' || mode === 'nav') && now - lastHud > 200) { lastHud = now; updateHud(now); }
@@ -768,6 +793,10 @@ fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) },
     back: { icon: 'straight', text: 'C\'est bon', street: 'Vous êtes dans le bon sens', voice: 'C\'est bon, vous êtes dans le bon sens.' },
     uturn: { icon: 'uturn', text: 'Faites demi-tour', street: 'Dès que possible, sans danger', voice: 'Faites demi-tour dès que possible.' },
   };
+  /** Mauvaise voie et plus le temps de se rabattre : on rassure, une seule fois, et on attend le nouveau trajet. */
+  const LATE = { text: 'Continuez', street: 'On recalcule le trajet', voice: 'Continuez, on recalcule.' };
+  let lateSaid = null, held = false;
+  let toolsBox = null;     // boutons : la balise ne doit pas passer dessous non plus
   let bannerBottom = null; // bas du bandeau : la balise ne doit pas passer dessous
   function readState(now) {
     if (mode === 'demo') return arrived ? 'arrived' : 'ok';
@@ -797,9 +826,19 @@ fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) },
       setText($('hud-dist'), arrived ? 'Arrivé' : '');
       setText($('hud-text'), !arrived ? 'Destination' : side ? `C'est ${side}` : 'Vous y êtes');
       setText($('hud-street'), mode === 'nav' ? dest.label : '');
-    } else if (!(mode === 'nav' && hudSteady && (tracker.suspect || turning(next.step, now)))) { // premier point suspect : on se tait et on ne change rien
+    } else if (lateStep) {
+      drawArrow('straight', 0); showLanes(null);
+      setText($('hud-dist'), ''); setText($('hud-text'), LATE.text); setText($('hud-street'), LATE.street);
+      if (lateSaid !== lateStep) { lateSaid = lateStep; prefix = ''; say(LATE.voice); }
+      held = true;
+    } else if (waiting(next)) {
+      const step = tracker.pending, sign = signBranches(step);
+      drawArrow(step.kind, sign.angle, sign.ghosts); showLanes(null);
+      setText($('hud-dist'), ''); setText($('hud-text'), step.text); setText($('hud-street'), 'On vérifie la route');
+      held = true;
+    } else if (!(mode === 'nav' && hudSteady && !held && (tracker.suspect || turning(next.step, now)))) { // premier point suspect : on se tait et on ne change rien
       const { step, distance } = next;
-      hudSteady = true; shown = step; shownAt = now;
+      hudSteady = true; held = false; shown = step; shownAt = now;
       const sign = signBranches(step);
       drawArrow(step.kind, sign.angle, sign.ghosts);
       showLanes(step, distance);
@@ -834,8 +873,12 @@ fuser.road({ heading, moving: tracker.speed > 1, turning: roadTurns(route, s) },
     $('status').hidden = !msg;
     setText($('status'), msg);
     bannerBottom = $('hud').parentElement.getBoundingClientRect().bottom;
+    const box = $('mute').parentElement.getBoundingClientRect();
+    toolsBox = { left: box.left, bottom: box.bottom };
     if (quitAsk && now > quitAsk) askQuit(false);
   }
+  /** Fourche franchie, branche pas encore confirmée : la consigne suivante attend, sauf si elle est trop proche pour attendre. */
+  const waiting = (next) => mode === 'nav' && !!tracker.pending && !(next.step.kind !== 'arrive' && next.distance < Math.max(60, tracker.speed * 7));
   /** Carrefour atteint mais voiture pas encore tournée : la consigne suivante attend qu'on soit dans la bonne rue. */
   function turning(step, now) {
     if (!shown || step === shown || tracker.s < shown.s || now - shownAt > 4000 || lastFix?.heading == null) return false;

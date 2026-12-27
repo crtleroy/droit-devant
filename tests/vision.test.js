@@ -313,3 +313,37 @@ if (process.env.NODE_TEST_CONTEXT || process.argv[1]?.endsWith('vision.test.js')
     } finally { await browser.close(); server.close(); }
   });
 }
+
+test('véhicule de devant : trouvé de près, distance juste, aucun inventé sur route libre ou sous un pont', () => {
+  const drive = (o, change = () => {}) => {
+    const V = new RoadVision(); let last = null, hits = 0;
+    for (let i = 0; i < 8; i++) {
+      const im = render({ light: 'jour', fast: true, pitch: (-2 + i * 0.5) * DEG, roll: 3 * DEG, yaw: 2 * DEG, travel: i * 2.2, seed: i + 1, ...o });
+      change(im); last = V.analyze(im, priorOf(im.truth, 1, 1), i * 80); if (last.ahead) hits++;
+    }
+    return { ahead: last.ahead, hits };
+  };
+  for (const z of [6, 8, 12]) {
+    const { ahead } = drive({ car: { x: 0.2, z } });
+    assert.ok(ahead && Math.abs(ahead.distance / z - 1) < 0.15, `${z} m : ${ahead?.distance}`);
+  }
+  assert.ok(drive({ car: { x: 0.2, z: 8 }, light: 'nuit' }).ahead, 'de nuit');
+  assert.equal(drive({}).hits, 0);
+  assert.equal(drive({ car: { x: 3.5, z: 9 } }).hits, 0, 'véhicule de la voie voisine');
+  // ombre d'un pont : large bande sombre couchée sur la chaussée
+  const shade = (im) => { for (let y = Math.round(im.truth.horizonY + F * 1.3 / 24); y < im.truth.horizonY + F * 1.3 / 12; y++) for (let x = 0; x < W; x++) for (let c = 0; c < 3; c++) im.data[(y * W + x) * 4 + c] *= 0.35; };
+  assert.equal(drive({}, shade).hits, 0, 'ombre de pont');
+});
+
+test('bords continus : rang de la voie depuis la droite, rien quand le bord n\'est pas vu', () => {
+  const see = (lines) => {
+    const V = new RoadVision(); let v;
+    for (let i = 0; i < 16; i++) { const im = render({ light: 'jour', fast: true, lines, travel: i * 2.2, seed: i + 1, half: [-9, 9] }); v = V.analyze(im, priorOf(im.truth, 0.5, 0.5), i * 80); }
+    return v.edges;
+  };
+  const dash = (x) => ({ x, w: 0.15, on: 3, off: 10 });
+  assert.equal(see([{ x: -5.25, w: 0.2 }, dash(-1.75), { x: 1.75, w: 0.22 }])?.fromRight, 1);
+  const middle = see([{ x: -5.25, w: 0.2 }, dash(-1.75), dash(1.75), { x: 5.25, w: 0.22 }]);
+  assert.equal(middle?.fromRight, 2); assert.equal(middle?.fromLeft, 2);
+  assert.equal(see([dash(-5.25), dash(-1.75), dash(1.75), dash(5.25)]), null);
+});

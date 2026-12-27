@@ -19,6 +19,10 @@
 //  - Les mètres supposent une caméra à 1,3 m : téléphone plus bas, voie lue plus large que nature.
 //  - `roll` est repris des capteurs (des lignes parallèles ne le révèlent pas), null s'ils ne le donnent pas.
 //  - `lanes` = {count, current, confidence}, current compté à partir de 1 depuis la gauche ; null dès que c'est douteux.
+//  - `edges` = {fromLeft, fromRight, confidence} : rang de notre voie depuis chaque bord CONTINU de la chaussée (1 = voie
+//    extrême), null du côté où ce bord n'est pas vu. Suffit pour savoir s'il reste des voies à traverser vers une sortie.
+//    Sur une rue à double sens, fromLeft peut compter les voies d'en face.
+//  - `ahead` = {distance, confidence} : arrière du véhicule qui nous précède dans la voie, en m (moins de 35), ou null.
 //  - `divergence` 0..1 : peinture qui part ailleurs que notre route (bretelle, carrefour).
 //  - `prior` doit venir des capteurs seuls : l'écart capteurs-image est suivi ici, le corriger en amont le compterait deux fois.
 //  - Largeur d'image conseillée : 360 px ; à 240, les tirets lointains se perdent.
@@ -36,7 +40,7 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const ramp = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
 
 const EMPTY = (t) => ({
-  t, confidence: 0, horizonY: null, vanishX: null, roll: null, lane: null, lanes: null, curvature: null, divergence: 0,
+  t, confidence: 0, horizonY: null, vanishX: null, roll: null, lane: null, lanes: null, edges: null, ahead: null, curvature: null, divergence: 0,
 });
 
 /** RGBA -> clarté (moyenne rouge-vert : la peinture jaunie par les phares y reste claire) et pixels valides. */
@@ -368,7 +372,7 @@ export class RoadVision {
   constructor() { this.reset(); }
 
   /** Oublie le suivi (nouvelle caméra, long arrêt de l'analyse). */
-  reset() { this.track = null; this.pending = null; this.laneCount = null; this.debug = null; }
+  reset() { this.track = null; this.pending = null; this.laneCount = null; this.sides = [null, null]; this.lead = null; this.debug = null; }
 
   analyze(image, prior = {}, t = prior.t ?? globalThis.performance?.now() ?? Date.now()) {
     const im = luminance(image);
@@ -402,7 +406,18 @@ export class RoadVision {
     segs.sort((a, b) => b.weight - a.weight);
     segs.length = Math.min(segs.length, 90);
     this.debug = { segs, sensor };
-    return this.decide(segs, sensor, { t, f, roll: Number.isFinite(prior.roll) ? prior.roll : null, down });
+    const view = this.decide(segs, sensor, { t, f, roll: Number.isFinite(prior.roll) ? prior.roll : null, down });
+    // Image trop peu sûre : on ne sait pas où regarder, ce qui ne prouve pas que le véhicule soit parti.
+    if (view.confidence >= 0.35 && this.debug.road) view.ahead = this.#follow(findVehicle(flat, this.debug.road, f));
+    return view;
+  }
+
+  /** Un véhicule n'est annoncé qu'après trois images d'accord sur quatre, et oublié après trois images sans lui. */
+  #follow(z) {
+    const p = this.lead;
+    if (z === null) { if (p && --p.n < 1) this.lead = null; } else if (p && Math.abs(z / p.z - 1) < 0.25) { p.z += (z - p.z) * 0.4; p.n = Math.min(5, p.n + 1); p.ok ||= p.n >= 3; } else if (!p || --p.n < 1) this.lead = { z, n: 1, ok: false };
+    const q = this.lead;
+    return q?.ok ? { distance: q.z, confidence: Math.min(0.9, 0.3 + 0.12 * q.n) } : null;
   }
 
   decide(segs, sensor, env) {
@@ -497,11 +512,16 @@ export class RoadVision {
       * (0.5 + 0.125 * Math.min(4, track?.n ?? 0)) : 0; // la voie n'est affirmée qu'après quelques images concordantes
     if (lane && laneTrust < 0.1) lane = null;
     const lanes = !jump && lane && divergence < 0.3 ? this.countLanes(lines, lane, confidence) : this.countLanes([], null, 0);
+    const edges = this.findEdges(!jump && lane && divergence < 0.3 && confidence > 0.45 ? lines : [], lane, confidence);
+    // milieu de voie en pente dans l'image, pour chercher le véhicule de devant
+    const road = jump ? held : best;
+    const mid = lane ? (lane.left != null && lane.right != null ? (lane.left + lane.right) / 2 : lane.left != null ? lane.left + 1.75 : lane.right - 1.75) : 0;
+    this.debug.road = { vx: road.vx, vy: road.vy, K: road.K, m: clamp(mid, -1.5, 1.5) / toX };
     // pendant le doute, on garde l'horizon et la direction suivis jusque-là, bien plus stables que la lecture qui saute
     if (jump) confidence = Math.min(confidence, 0.65 * track.confidence);
     const out = jump ? env.down(held.vx, held.vy) : env.down(best.vx, best.vy);
     const view = {
-      t, confidence, horizonY: out.y, vanishX: out.x, roll: env.roll, divergence, lanes,
+      t, confidence, horizonY: out.y, vanishX: out.x, roll: env.roll, divergence, lanes, edges, ahead: null,
       lane: lane && { left: lane.left, right: lane.right, confidence: laneTrust },
       curvature: jump || divergence > 0.6 || sdCurve > 0.003 ? null : curvature,
     };
@@ -537,6 +557,32 @@ export class RoadVision {
     return ramp(out / (out + q.explained + 1e-6), 0.1, 0.4);
   }
 
+  /** Rang de notre voie depuis chaque bord continu. Chaque côté se confirme sur plusieurs images. */
+  findEdges(lines, lane, confidence) {
+    const good = lines.filter((l) => l.weight > 1.2);
+    const width = lane?.left != null && lane.right != null ? lane.right - lane.left : null;
+    const rank = (side) => {
+      if (width === null) return null;
+      const from = side ? lane.right : lane.left, sign = side ? 1 : -1;
+      const out = good.filter((l) => sign * (l.X - from) > -0.05).sort((a, b) => sign * (a.X - b.X));
+      const i = out.findIndex((l) => l.solid > 0.7);
+      // au-delà d'un trait continu, une autre ligne : c'est une séparation entre voies, pas le bord de la chaussée
+      if (i < 0 || (out[i + 1] && Math.abs(out[i + 1].X - out[i].X) > 1.5)) return null;
+      const steps = Math.abs(out[i].X - from) / width, n = Math.round(steps);
+      return n < 4 && Math.abs(steps - n) < 0.25 ? n + 1 : null;
+    };
+    const ranks = [0, 1].map((side) => {
+      const v = rank(side), p = this.sides[side];
+      if (v === null) this.sides[side] = p && p.n > 1 ? { ...p, n: p.n - 1 } : null;
+      else if (p?.v === v) p.n = Math.min(12, p.n + 1);
+      else this.sides[side] = p && p.n > 3 ? { ...p, n: p.n - 3 } : { v, n: 1 };
+      const q = this.sides[side];
+      if (q && q.n >= 6) q.ok = true;
+      return q?.ok ? q.v : null;
+    });
+    return ranks[0] === null && ranks[1] === null ? null : { fromLeft: ranks[0], fromRight: ranks[1], confidence: Math.min(0.8, Math.max(confidence, 0.4)) };
+  }
+
   /** Nombre de voies : seulement si deux lignes continues le bornent et si plusieurs images de suite le confirment. */
   countLanes(lines, lane, confidence) {
     let found = null;
@@ -556,6 +602,65 @@ export class RoadVision {
     if (!found || this.laneCount.n < 4) return null;
     return { ...found, confidence: Math.min(0.8, confidence) };
   }
+}
+
+/**
+ * Arrière du véhicule qui précède, sans apprentissage. Deux indices doivent se rejoindre :
+ *  - l'ombre sous la caisse : une bande nettement plus sombre que la chaussée qui la précède, sur toute la largeur ;
+ *  - deux flancs VERTICAUX dans l'image, écartés comme un véhicule. Une ombre, un raccord de goudron ou une peinture
+ *    sont couchés sur le sol : leurs bords convergent vers le point de fuite, ils ne montent jamais droit.
+ * Renvoie la distance en m, ou null.
+ */
+export function findVehicle(im, road, f) {
+  const { lum, bad, w, h } = im;
+  const at = (u, v) => {
+    const x = Math.round(u + w / 2), y = Math.round(v + h / 2);
+    return x < 0 || y < 0 || x >= w || y >= h || bad[y * w + x] ? NaN : lum[y * w + x];
+  };
+  const center = (d) => road.vx + road.m * d + road.K / d;
+  const dMin = (H * f) / 35, dMax = Math.min(h / 2 - road.vy - 1, (H * f) / 3.5);
+  const past = []; // clarté de la chaussée sur les dernières lignes
+  for (let d = dMax; d > dMin; d--) {
+    const v = road.vy + d, px = d / H, u = center(d);
+    let s = 0, n = 0, lo = Infinity, hi = 0;
+    for (let o = -0.6; o < 0.61; o += 0.1) { const l = at(u + o * px, v); if (l >= 0) { s += l; n++; lo = Math.min(lo, l); hi = Math.max(hi, l); } }
+    if (n < 9) { past.length = 0; continue; }
+    const m = s / n;
+    if (past.length >= 5) {
+      const ref = [...past].sort((a, b) => a - b)[past.length >> 1];
+      if (ref > 12 && hi < 0.85 * ref && m < 0.68 * ref && sidesOf(at, u, v, px, ref)) return (H * f) / d;
+    }
+    past.push(m);
+    if (past.length > 12) past.shift();
+  }
+  return null;
+}
+
+/** Deux flancs verticaux au-dessus de l'ombre, l'un à gauche, l'autre à droite, à la bonne distance l'un de l'autre. */
+function sidesOf(at, u, v, px, ref) {
+  const step = Math.max(1, 0.05 * px), gap = Math.max(1, 0.05 * px);
+  const rows = [];
+  for (let z = 0.2; z < 0.96; z += 0.05) rows.push(z);
+  const edge = (from, to) => { // part des hauteurs où l'image change franchement à cette colonne
+    let best = 0, where = 0;
+    for (let x = from * px; x <= to * px; x += step) {
+      let n = 0;
+      for (const z of rows) {
+        const y = v - z * px;
+        if (Math.max(Math.abs(at(u + x + gap, y) - at(u + x - gap, y)), Math.abs(at(u + x + 2 * gap, y) - at(u + x - 2 * gap, y))) > Math.max(5, 0.16 * ref)) n++;
+      }
+      if (n > best) { best = n; where = x / px; }
+    }
+    return { part: best / rows.length, where };
+  };
+  const l = edge(-1.7, -0.45), r = edge(0.45, 1.7), width = r.where - l.where;
+  // l'ombre s'arrête avec le véhicule : juste à côté, au moins d'un côté, on retrouve la chaussée
+  const beside = (from) => { let n = 0; for (let k = 0; k < 6; k++) if (at(u + (from + (k - 2.5) * 0.08) * px, v) > 0.72 * ref) n++; return n >= 5; };
+  // Tout près, un flanc sort vite du cadre d'un téléphone vertical : l'autre suffit alors, s'il est parfaitement net.
+  const out = (o) => !(at(u + o * px, v - 0.5 * px) >= 0);
+  if (out(-0.95) || out(0.95)) { const only = out(-0.95) ? r : l; return only.part >= 0.9 && Math.abs(only.where) > 0.6 && beside(only.where + 0.45 * Math.sign(only.where)); }
+  if (l.part < 0.65 || r.part < 0.65 || l.part + r.part < 1.45 || width < 1.25 || width > 2.8) return false;
+  return beside(l.where - 0.45) || beside(r.where + 0.45);
 }
 
 /**

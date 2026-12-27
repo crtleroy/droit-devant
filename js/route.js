@@ -1,5 +1,5 @@
 // Itinéraire : lecture d'une réponse OSRM, polyligne lissée, manœuvres et textes français.
-import { angleDiff, distance, toLatLon, EARTH_RADIUS } from './geo.js?v=4';
+import { angleDiff, distance, toLatLon, EARTH_RADIUS } from './geo.js?v=5';
 
 const RAD = Math.PI / 180;
 const M_PER_DEG = EARTH_RADIUS * RAD;

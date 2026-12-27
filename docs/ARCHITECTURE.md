@@ -48,6 +48,7 @@ Caméra : `{x, y, h, yaw, pitch, f, cx, cy}` ; `pitch` positif vers le haut, `f`
 - `.next() -> {step, distance} | null` ; `.remaining() -> {distance, duration}`
 - `.doubt` : deux points GPS de suite que l'itinéraire n'explique pas (virage raté, mauvaise rue) ; `.suspect` dès le premier ;
   `.wrongWay` : contresens confirmé ; `.gap` : distance du dernier point au tracé. En cas de doute, l'interface n'affiche ni n'annonce rien
+- `.pending` : fourche ou bretelle franchie dont la branche n'est pas confirmée (cap GPS, puis écart de position), au plus 350 m
 - offRoute seulement après 3 points consécutifs trop loin (max(35 m, 2 x précision))
 
 `js/projection.js` (pur)
@@ -55,8 +56,8 @@ Caméra : `{x, y, h, yaw, pitch, f, cx, cy}` ; `pitch` positif vers le haut, `f`
 - `horizonY(cam)` ; `focal(longSidePx, fovDeg)`
 
 `js/overlay.js`
-- `drawOverlay(ctx, {cam, tracker, laneOffset, width, height, time, pose?, accuracy?, top?, mask?})` : ligne lumineuse posée au sol
-  (voir version 4), autres branches du carrefour en gris barré, balise type J4 dressée dans la scène, repère de destination.
+- `drawOverlay(ctx, {cam, tracker, laneOffset, width, height, time, pose?, accuracy?, top?, tools?, guide?, pending?, ahead?, heading?, mask?})` : ligne lumineuse posée au sol
+  (voir plus bas), autres branches du carrefour en gris barré, balise type J4 dressée dans la scène, repère de destination.
   `pose` = `PoseFuser.current` (parfaite par défaut), `accuracy` = précision du GPS, `top` = bas du bandeau, `mask` = `{canvas, matrix}`
 - `buildPath`, `branchCertainty`, `roadHeading` : purs, testés
 
@@ -75,7 +76,7 @@ Caméra : `{x, y, h, yaw, pitch, f, cx, cy}` ; `pitch` positif vers le haut, `f`
 `fonts/` : Overpass servie localement (OFL), aucun appel à un tiers
 `js/config.js` : `DEMO_ONLY`
 
-## Réalité augmentée (version 4)
+## Réalité augmentée (depuis la version 4)
 
 Caméra : `{x, y, h, yaw, pitch, roll, f, cx, cy}` ; `roll` en radians, positif quand l'horizon penche vers le bas à droite de l'écran.
 Tout le calcul d'image se fait sur le téléphone. Aucune image ne sort.
@@ -88,6 +89,8 @@ Tout le calcul d'image se fait sur le téléphone. Aucune image ne sort.
   - `lane = {left, right, confidence}` : bords de la voie du véhicule au sol, mètres à droite de l'axe caméra
     (left < 0 < right en général) pour une hauteur de caméra de 1,3 m ; un seul bord peut être connu
   - `curvature` en 1/m, positive à droite, valable sur ~10-50 m
+  - `edges = {fromLeft, fromRight, confidence}` : rang de la voie depuis chaque bord continu de la chaussée, null si ce bord n'est pas vu
+  - `ahead = {distance, confidence}` : arrière du véhicule qui précède (ombre sous la caisse et flancs verticaux), ou null
   - `mask = {data: Uint8Array, width, height}` facultatif : 255 = chaussée visible, 0 = autre (véhicule, piéton, capot)
 - worker : reçoit `{id, bitmap, prior}`, répond `{id, view, ms}` ; une seule image en vol ; cadence visée 10 à 15 Hz
 
@@ -101,10 +104,19 @@ Tout le calcul d'image se fait sur le téléphone. Aucune image ne sort.
   L'image corrige l'écart entre capteurs et route ; elle est comparée à la pose de l'instant de la capture, pas à celle de l'arrivée du résultat.
 
 `js/vision-loop.js` : `new VisionLoop({onView})` ; `.tick(...)` à chaque image ; une image en vol, cadence adaptée à la durée du calcul,
-abandon après trois pannes du worker : le guidage continue sur les capteurs. Tous les imports et le worker portent le même `?v=`.
+après trois pannes de suite, pause de 30 s puis nouvel essai : entre-temps le guidage continue sur les capteurs. Tous les imports et le worker portent le même `?v=`.
+
+`js/lanes.js` (pur) : `new LaneGuide()` ; `.view(roadView, t)` ; `.update({step, distance, speed}, t) -> {state, side, fast}`
+- `state` : `free` (rien à vérifier), `good`, `doubt`, `bad`, `late` (plus le temps de se rabattre). `side` : côté où se rabattre
+- Sur voie rapide (`fast`), la bretelle n'est peinte que dans l'état `good` ; sinon la ligne pâlit, reste dans sa voie et s'arrête
+  avant la séparation. `late` affiche et dit « Continuez, on recalcule ». En ville, jamais de flèche vers la gauche (voies d'en face)
+- Après la fourche, `Tracker.pending` garde la ligne pâle et la consigne suivante en attente
+
+Téléphone baissé puis relevé : `PoseFuser.current().lost` et `quality = 0` jusqu'à relecture de la route (6 s au plus), rien n'est peint.
+La courbure vue dans l'image est bornée autour de celle de l'itinéraire, d'autant plus près que l'on roule vite.
 
 Carrefour : la branche n'est désignée au sol que si les branches et les carrefours voisins sont plus écartés que la précision du GPS ;
-sinon elle s'estompe, le panneau et les voies restent. On ne dit jamais dans quelle voie se trouve la voiture.
+sinon elle s'estompe, le panneau et les voies restent. On ne dit jamais dans quelle voie se trouve la voiture ; on montre seulement de quel côté aller.
 
 Tracé : une ligne posée au sol comme dans un jeu vidéo, centrée sur la voie détectée, qui suit la courbure vue dans l'image
 puis rejoint la forme de l'itinéraire au loin ; elle commence devant le capot, s'arrête à l'horizon, et passe derrière les véhicules

@@ -5,7 +5,7 @@
 //   pose = capteurs à l'instant de l'image (rapide) + décalage (lent, corrigé par l'analyse de l'image).
 // Le cap se traite dans un repère absolu : une rotation, qu'elle vienne de la main ou d'un virage de la voiture,
 // déplace l'image exactement de la même façon. Il n'y a donc pas à deviner laquelle des deux a tourné.
-import { poseFromVanishing, vanishingPoint } from './projection.js?v=4';
+import { poseFromVanishing, vanishingPoint } from './projection.js?v=5';
 
 const RAD = Math.PI / 180;
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -16,6 +16,7 @@ const ease = (dt, tau) => 1 - Math.exp(-dt / tau);
 export const MIN_CONFIDENCE = 0.4;
 const KEEP = 2;            // s d'historique, pour retrouver la pose d'une image analysée en retard
 const SMOOTH = 0.02;       // demi-fenêtre de lissage, s : efface le bruit du capteur, pas le mouvement de la main
+const DOWN = 42 * RAD;     // incliné au-delà, le téléphone ne filme plus la route
 const LANE_WIDTH = 3.5;    // m, quand un seul bord est visible
 const GATES = { pitch: 3 * RAD, roll: 4 * RAD, yaw: 5 * RAD }; // écart au-delà duquel une image isolée n'est pas crue
 
@@ -63,6 +64,7 @@ export class PoseFuser {
     this.baseYaw = 0; this.restarts = 0; // cap des capteurs seuls ; nombre de fois où l'analyse doit repartir de zéro
     this.shift = 0; this.lagNum = 0; this.lagDen = 0; // retard de la vidéo, mesuré : voir #delay
     this.clock = null;
+    this.downSince = null; this.lostAt = null; // téléphone baissé depuis ; relevé à, tant que la route n'a pas été relue
   }
 
   /** Mesures interrompues (arrière-plan) : le cap devra être raccroché, le reste est gardé. */
@@ -74,6 +76,17 @@ export class PoseFuser {
     const h = this.history, last = h[h.length - 1];
     if (last && t <= last.t) return;
     let yaw = last?.yaw ?? 0;
+    // Téléphone baissé (posé, sur les genoux) : au retour, l'ancien calage ne vaut plus rien tant qu'on n'a pas relu la route.
+    if (Math.abs(pose.pitch) > DOWN) {
+      this.downSince ??= t;
+      if (t - this.downSince > 0.4) { this.lostAt = t; this.trust = this.quality = 0; }
+    } else {
+      if (this.lostAt !== null && this.downSince !== null) {
+        this.anchored = false; this.seen = 0; this.odd = []; this.visionAt = this.laneAt = this.curveAt = -Infinity;
+        this.laneTrust = this.curveTrust = 0; this.askew = this.askewFor = 0; this.lostAt = t;
+      }
+      this.downSince = null;
+    }
     // Téléphone presque à plat : le cap de la caméra n'a plus de sens, on garde le dernier.
     if (Math.abs(pose.pitch) < 65 * RAD) {
       if (this.lastHeading !== null) {
@@ -149,6 +162,7 @@ export class PoseFuser {
 
     // Confiance : monte en une demi-seconde, tient une seconde et demie sans image, puis s'efface en 6 s.
     const want = this.trust * (1 - ramp(sinceVision, 1.5, 7.5));
+    if (this.lostAt !== null && this.downSince === null && t - this.lostAt > 6) this.lostAt = null; // rien à relire : on fait sans
     this.quality += (want - this.quality) * ease(dt, want > this.quality ? 0.35 : 0.25);
     const lane = turning ? 0 : 1 - ramp(t - this.laneAt, 0.8, 2.5);
     this.laneTrust += (lane - this.laneTrust) * ease(dt, 0.3);
@@ -180,7 +194,7 @@ export class PoseFuser {
    * Renvoie true si l'image a été retenue.
    */
   vision(view, mark, t) {
-    if (!view || !(view.confidence >= MIN_CONFIDENCE) || t - mark.t > 1.5) return false;
+    if (!view || this.downSince !== null || !(view.confidence >= MIN_CONFIDENCE) || t - mark.t > 1.5) return false;
     const rollObs = Number.isFinite(view.roll) ? view.roll : mark.raw.roll + this.bias.roll;
     if (!Number.isFinite(view.horizonY)) return false;
     const hasX = Number.isFinite(view.vanishX);
@@ -206,6 +220,7 @@ export class PoseFuser {
       this.seen = 0;
     }
     this.odd = [];
+    if (this.lostAt !== null && this.downSince === null && this.seen >= 2) this.lostAt = null;
     if (this.seen >= 3) this.#delay(mark, gap);
     const sure = ramp(view.confidence, MIN_CONFIDENCE - 0.15, 0.85);
     // Sans capteur, l'image est seule à suivre la main : on la croit davantage.
@@ -268,7 +283,8 @@ export class PoseFuser {
       laneTrust: this.laneTrust,
       curvature: this.curvature,
       curveTrust: this.curveTrust,
-      quality: this.quality,
+      quality: this.lostAt === null ? this.quality : 0,
+      lost: this.lostAt !== null, // rien à montrer : ni la route ni les capteurs ne disent où elle est
       shift: this.shift,
     };
   }
